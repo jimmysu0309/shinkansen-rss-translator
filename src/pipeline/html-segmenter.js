@@ -17,6 +17,7 @@
 //     半殘配對補標記、重複標記去重、遺失的原子元素(圖片 / hr / code)補回段尾、殘留標記剝除、
 //     CJK 標記旁幻覺空白收斂與中英交界補空格;單一段落壞掉不影響其他段落
 //   ✓ 模型幻覺的字面 \n / HTML 標籤字面(原文沒有的)剝除,不讓「</sub>」顯示在譯文
+//   ✓ 數學公式(MathML / MathJax / KaTeX)整顆原子保留;首字放大(drop cap)整字送翻、回填只留首字 —— 跟進 Shinkansen v2.7.11
 //   ✗ 不驗:真實翻譯品質(整合測試 translateEntry 驗)
 //
 // 歷史:v1 用「文字節點層級」切段(結構安全但句子被 inline 切碎);此版換 block+佔位符提升語序品質。
@@ -94,7 +95,20 @@ function stripHallucinatedTags(t, src) {
 }
 function hasTranslatable(s) { return !!s && /[\p{L}\p{N}]/u.test(s); }
 function isBlock(el) { return BLOCK_TAGS.has(el.tagName); }
-function isAtomic(el) { return ATOMIC_TAGS.has(el.tagName); }
+// 數學公式整顆保留(跟進上游 v2.6.x content-ns isMathElement 併入 isAtomicPreserve):
+// MathML <math>、MathJax v3 <mjx-container>、KaTeX / MathJax v2 的根 class。不保留的話公式內每個
+// <mi>/<mo> 都變配對標記送翻(KaTeX 還連 LaTeX 原文 + aria-hidden 副本一起送),只有公式的段落也會被送翻。
+// 走原子後:段內公式 → ⟦*N⟧;只剩公式的段落在 segmentHtml 的可翻文字過濾掉、不送翻。
+const MATH_ROOT_CLASSES = ['katex', 'MathJax', 'MathJax_Display', 'MathJax_CHTML', 'MathJax_SVG'];
+function isMathElement(el) {
+  const ln = el.localName;
+  if (ln === 'math' || ln === 'mjx-container') return true;
+  const cl = el.classList;
+  if (!cl) return false;
+  for (const c of MATH_ROOT_CLASSES) if (cl.contains(c)) return true;
+  return false;
+}
+function isAtomic(el) { return ATOMIC_TAGS.has(el.tagName) || isMathElement(el); }
 function containsBlock(el) {
   for (const c of el.children) {
     if (isBlock(c)) return true;
@@ -102,20 +116,68 @@ function containsBlock(el) {
   }
   return false;
 }
+// ── 被元素切開的首字(drop cap,跟進上游 v2.7.10 / v2.7.11 splitInitialTail / trimSplitInitialShell)──
+// `<p><span class="cap">T</span>hey were born…</p>` 照一般配對送出是 `⟦0⟧T⟦/0⟧hey were born`,
+// 模型把「T」當要保留的內容 → 譯文「T他們出生…」。改成整個單字進佔位符(`⟦0⟧They⟦/0⟧ were born`),
+// 回填時元素只留譯文第一個字、其餘接在元素後面。只看結構:段落開頭 + 元素(可為每層只包一個子元素的
+// 巢狀外框)只包 1–3 個拉丁 / 希臘 / 西里爾字母 + 緊接字母開頭的文字節點。中日文不認(無字間空白,
+// 「緊接字母」會吞到句尾);連結不認(縮成一個字會改到連結範圍)。
+const RE_SHORT_LETTERS = /^[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}]{1,3}$/u;
+const RE_LEADING_LETTERS = /^[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}]+/u;
+function splitInitialTail(child) {
+  const chain = [];
+  let leaf = child;
+  while (leaf.tagName !== 'A' && leaf.children.length === 1 && leaf.childNodes.length === 1) {
+    leaf = leaf.firstElementChild;
+    chain.push(leaf);
+  }
+  if (leaf.tagName === 'A' || leaf.children.length > 0) return null;
+  if (!RE_SHORT_LETTERS.test(leaf.textContent || '')) return null;
+  const next = child.nextSibling;
+  if (!next || next.nodeType !== TEXT_NODE) return null;
+  const m = RE_LEADING_LETTERS.exec(next.nodeValue || '');
+  return m ? { tail: m[0], chain } : null;
+}
+// 回填端:首字元素只留譯文第一個字(包回內層外框),回傳要接在元素後面的其餘文字
+function trimSplitInitialShell(shell, chain) {
+  if (shell.childNodes.length !== 1 || shell.firstChild.nodeType !== TEXT_NODE) return '';
+  const chars = Array.from((shell.firstChild.nodeValue || '').replace(/^\s+/, ''));
+  if (!chars.length) return '';
+  if (chain.length) {
+    shell.removeChild(shell.firstChild);
+    let holder = shell;
+    for (const el of chain) holder = holder.appendChild(el.cloneNode(false));
+    holder.appendChild(shell.ownerDocument.createTextNode(chars[0]));
+  } else {
+    shell.firstChild.nodeValue = chars[0];
+  }
+  return chars.slice(1).join('');
+}
+
 // ── 序列化:inline 內容 → 帶佔位符的純文字 + markers 對照 ──
 // nodes:一個區塊的 childNodes,或容器下一串「鬆散 inline run」的兄弟節點
 function serializeInline(nodes) {
-  const markers = []; // markers[n] = { atomic, node }
+  const markers = []; // markers[n] = { atomic, node, splitChain? }
   let s = '';
+  const splitSkip = { node: null, len: 0 }; // drop cap:下一個文字節點已併進佔位符的字母數
   const walk = (list) => {
     for (const node of list) {
       if (node.nodeType === TEXT_NODE) {
-        s += collapseWs(node.nodeValue);
+        let v = node.nodeValue;
+        if (node === splitSkip.node) { v = v.slice(splitSkip.len); splitSkip.node = null; }
+        s += collapseWs(v);
       } else if (node.nodeType === ELEMENT_NODE) {
         // 段內 inline 的 translate="no" / notranslate 整顆保留為 ⟦*N⟧ 不送翻(人名、代碼、icon 名)
         if (SKIP_TAGS.has(node.tagName) || isAtomic(node) || isNoTranslateMarked(node)) {
           const n = markers.length; markers.push({ atomic: true, node }); s += ATOM(n);
         } else {
+          const split = !s.trim() ? splitInitialTail(node) : null;
+          if (split) {
+            const n = markers.length; markers.push({ atomic: false, node, splitChain: split.chain });
+            splitSkip.node = node.nextSibling; splitSkip.len = split.tail.length;
+            s += OPEN(n) + node.textContent + split.tail + CLOSE(n);
+            continue;
+          }
           const n = markers.length; markers.push({ atomic: false, node }); s += OPEN(n);
           walk(node.childNodes);
           s += CLOSE(n);
@@ -127,7 +189,7 @@ function serializeInline(nodes) {
   return { text: s.trim(), markers };
 }
 
-// ── 譯文修復:移植上游 content-serialize.js(v2.5.8)的佔位符修復鏈 ──
+// ── 譯文修復:移植上游 content-serialize.js(v2.7.12)的佔位符修復鏈 ──
 // 上游是瀏覽器 content script(IIFE + window.__SK),無法 import,故重寫;
 // 這是同一份事實的雙實作,升級 submodule 時照 CLAUDE.md 鐵律 2 比對同步。
 const CJK = '[\\u3400-\\u9fff\\uf900-\\ufaff\\u3000-\\u303f\\uff00-\\uffef]'; // = SK.CJK_CHAR
@@ -142,8 +204,9 @@ const RE_CJK_RUN_HEAD = new RegExp('^((?:[ \\t]*(?:' + TOK_SRC + '))+[ \\t]*)(?=
 const RE_CJK_RUN_TAIL = new RegExp('(' + CJK + ')((?:[ \\t]*(?:' + TOK_SRC + '))+[ \\t]*)$');
 const RE_STRAY_HALF_CLOSE_G = /[*/]\d+⟧/g;
 const RE_STRAY_BRACKETS_G = /[⟦⟧❰❱]/g;
-// 與上游差一處:加注首字元用 [^\s⟧] 而非 \S——\S 會吃到 ⟧,把「⟦ 0 ⟧貓⟦/0 ⟧」整段誤當一個加注標記(上游同 bug)
-const RE_NORM_ANNOTATED_G = /⟦\s*(\*?\/?\d+)[ \t]+[^\s⟧][^⟧]{0,28}⟧/g;
+// 加注範圍排除 ⟦ 與 ⟧(上游 v2.6.x 對齊):不排除 ⟦ 時,「⟦0 連結文字⟦/0⟧」(漏 ⟧)會一路吃到下一個標記的 ⟧,
+// 連結文字整段消失;首字元排除 ⟧ 防「⟦ 0 ⟧貓⟦/0 ⟧」整段被當加注(本專案先修、上游後來同修)
+const RE_NORM_ANNOTATED_G = /⟦\s*(\*?\/?\d+)[ \t]+[^\s⟦⟧][^⟦⟧]{0,28}⟧/g;
 const RE_NORM_SPACED_G = /⟦\s*(\*?\/?\d+)\s*⟧/g;
 const RE_NORM_MANGLED_CLOSE_G = /⟦(\*?\/?\d+)(?:[»›❱》〉≫]|(?=[^⟧0-9])|$)/g;
 const RE_TOK_G = /⟦(\*)?(\/)?(\d+)⟧/g;
@@ -350,8 +413,10 @@ function parseInto(container, text, markers, used) {
         used.add(n);
         const shell = mk.node.cloneNode(false);
         parseInto(shell, m[2], markers, used);
+        const splitRest = mk.splitChain ? trimSplitInitialShell(shell, mk.splitChain) : '';
         maybePadCjkLatin(container, shell);
         container.appendChild(shell);
+        if (splitRest) container.appendChild(doc.createTextNode(splitRest));
       } else {
         parseInto(container, m[2], markers, used); // 壞索引:殼丟掉、內文保留
       }
@@ -446,7 +511,7 @@ function collectTextNodes(root, out, noTr, skipped = false) {
   for (const node of root.childNodes) {
     if (node.nodeType === TEXT_NODE) {
       if (!skipped && hasTranslatable(node.nodeValue)) out.push(node);
-    } else if (node.nodeType === ELEMENT_NODE && !TN_SKIP.has(node.tagName)) {
+    } else if (node.nodeType === ELEMENT_NODE && !TN_SKIP.has(node.tagName) && !isMathElement(node)) {
       // translate="no" / notranslate 子樹不收;translate="yes" 後代重開(語意同 collectUnits)
       let sk = skipped;
       if (sk) { if (isTranslateYes(node)) sk = false; }
@@ -482,9 +547,11 @@ function segmentTextNodes(body) {
 /**
  * 切段。回傳 { texts, reassemble }。
  * @param {string} html 文章內容 HTML(片段即可)
- * @param {{mode?: 'placeholder'|'textnode'}} [opts]
+ * @param {{mode?: 'placeholder'|'textnode', keepUnchanged?: boolean}} [opts]
  *   placeholder(預設,給 Gemini):block + ⟦⟧ 佔位符,整句語境、語序準。
  *   textnode(給 Google 翻譯):逐文字節點、無標記,避免純文字 MT 弄壞佔位符。
+ *   keepUnchanged(僅 placeholder):譯文與送翻文字完全相同的段落不重建、原 DOM 原封不動
+ *     (OpenCC 標點後處理用:只改有動到標點的段落,其餘段落的空白 / 結構不受重建影響)。
  */
 export function segmentHtml(html, opts = {}) {
   const { document } = parseHTML(`<!DOCTYPE html><html><body>${html || ''}</body></html>`);
@@ -512,6 +579,7 @@ export function segmentHtml(html, opts = {}) {
     for (let i = 0; i < prepared.length; i++) {
       const p = prepared[i];
       const t = translations[i];
+      if (opts.keepUnchanged && t === p.text) continue;
       const val = (t === undefined || t === null || t === '') ? p.text : stripHallucinatedTags(stripLiteralNewlines(t, p.text), p.text); // 空譯文保留原文
       if (p.u.kind === 'block') {
         const el = p.u.node;

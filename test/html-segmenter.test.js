@@ -6,7 +6,7 @@
 //   ✓ 防禦式回填:LLM 弄壞標記不崩、空譯文保留原文
 //   ✓ 跳過 script/style/pre;圖片保留
 import { describe, it, expect } from 'vitest';
-import { segmentHtml } from '../src/pipeline/html-segmenter.js';
+import { segmentHtml, normalizeLlmPlaceholders } from '../src/pipeline/html-segmenter.js';
 
 // 假翻譯:原樣回傳(保留佔位符)→ 驗證回填能重建原結構
 const identity = (texts) => texts.slice();
@@ -345,5 +345,75 @@ describe('CJK 空白收斂與中英交界補空格(#6)', () => {
     expect(reassemble(['今天使用⟦0⟧Apple⟦/0⟧吧。'])).toBe('<p>今天使用 <a href="x">Apple</a>吧。</p>');
     expect(segmentHtml('<p>Use <a href="x">Apple</a> today.</p>').reassemble(['今天使用 ⟦0⟧Apple⟦/0⟧ 吧。']))
       .toBe('<p>今天使用 <a href="x">Apple</a> 吧。</p>');
+  });
+});
+
+// ─── 跟進 Shinkansen v2.5.9 ~ v2.7.12 的切段 / 回填修正(2026-11-29 submodule 升級)───
+describe('加注標記漏 ⟧ 不吃掉連結文字(上游 RE_NORM_ANNOTATED 排除 ⟦)', () => {
+  it('normalizeLlmPlaceholders:⟦0 連結文字⟦/0⟧ → 補成 ⟦0⟧ 連結文字⟦/0⟧(多的空白由回填的 CJK 空白收斂清掉)', () => {
+    expect(normalizeLlmPlaceholders('請看⟦0 連結文字⟦/0⟧以了解更多')).toBe('請看⟦0⟧ 連結文字⟦/0⟧以了解更多');
+  });
+  it('回填:連結文字保留、連結範圍正確', () => {
+    const { reassemble } = segmentHtml('<p>See <a href="/x">the docs</a> for more.</p>');
+    expect(reassemble(['請看⟦0 官方文件⟦/0⟧以了解更多'])).toBe('<p>請看<a href="/x">官方文件</a>以了解更多</p>');
+  });
+  it('既有加注收斂不受影響:⟦0 drug⟧ / ⟦ 0 ⟧', () => {
+    expect(normalizeLlmPlaceholders('一隻⟦0 drug⟧貓⟦/0⟧')).toBe('一隻⟦0⟧貓⟦/0⟧');
+    expect(normalizeLlmPlaceholders('⟦ 0 ⟧貓⟦/0 ⟧')).toBe('⟦0⟧貓⟦/0⟧');
+  });
+});
+
+describe('數學公式整顆原子保留(上游 isMathElement)', () => {
+  const MATHML = '<math><mi>E</mi><mo>=</mo><mi>m</mi><msup><mi>c</mi><mn>2</mn></msup></math>';
+  const KATEX = '<span class="katex"><span class="katex-mathml"><math><mi>x</mi></math></span>'
+    + '<span class="katex-html" aria-hidden="true">x^2</span></span>';
+  it('段內 MathML → ⟦*N⟧,回填結構完整', () => {
+    const { texts, reassemble } = segmentHtml(`<p>The energy is ${MATHML} as Einstein said.</p>`);
+    expect(texts).toEqual(['The energy is ⟦*0⟧ as Einstein said.']);
+    expect(reassemble(['能量是 ⟦*0⟧,愛因斯坦說。'])).toContain(MATHML);
+  });
+  it('KaTeX → 原子,LaTeX 原文 / aria-hidden 副本不送翻', () => {
+    const { texts } = segmentHtml(`<p>Let ${KATEX} be positive.</p>`);
+    expect(texts).toEqual(['Let ⟦*0⟧ be positive.']);
+  });
+  it('只有公式的段落不送翻、原樣保留', () => {
+    const html = `<p><span class="katex-display">${KATEX}</span></p>`;
+    const { texts, reassemble } = segmentHtml(html);
+    expect(texts).toEqual([]);
+    expect(reassemble([])).toBe(html);
+  });
+  it('容器內獨立的區塊公式不被當成段落', () => {
+    const { texts } = segmentHtml('<div><p>A.</p><math display="block"><mi>a</mi><mo>+</mo><mi>b</mi></math><p>B.</p></div>');
+    expect(texts).toEqual(['A.', 'B.']);
+  });
+  it('textnode 模式(Google)也不收公式內文字', () => {
+    const { texts } = segmentHtml(`<p>Energy ${MATHML} here.</p>`, { mode: 'textnode' });
+    expect(texts).toEqual(['Energy', 'here.']);
+  });
+});
+
+describe('首字放大(drop cap)不殘留原文首字母(上游 splitInitialTail)', () => {
+  it('整個單字進佔位符;回填首字元素只留譯文第一個字', () => {
+    const { texts, reassemble } = segmentHtml('<p><span class="dropcap">T</span>hey were born in a small town.</p>');
+    expect(texts).toEqual(['⟦0⟧They⟦/0⟧ were born in a small town.']);
+    expect(reassemble(['⟦0⟧他們⟦/0⟧出生在一個小鎮。'])).toBe('<p><span class="dropcap">他</span>們出生在一個小鎮。</p>');
+  });
+  it('巢狀外框(<strong><span>S</span></strong>ome)回填時包回內層', () => {
+    const { texts, reassemble } = segmentHtml('<p><strong><span style="color:red">S</span></strong>ome people like it.</p>');
+    expect(texts).toEqual(['⟦0⟧Some⟦/0⟧ people like it.']);
+    expect(reassemble(['⟦0⟧有些⟦/0⟧人喜歡它。'])).toBe('<p><strong><span style="color:red">有</span></strong>些人喜歡它。</p>');
+  });
+  it('反例:連結、非段落開頭、中文都不觸發', () => {
+    expect(segmentHtml('<p><a href="#">T</a>hey</p>').texts).toEqual(['⟦0⟧T⟦/0⟧hey']);
+    expect(segmentHtml('<p>Hi <b>T</b>hey</p>').texts).toEqual(['Hi ⟦0⟧T⟦/0⟧hey']);
+    expect(segmentHtml('<p><span>東</span>京很大</p>').texts).toEqual(['⟦0⟧東⟦/0⟧京很大']);
+  });
+});
+
+describe('keepUnchanged(OpenCC 標點後處理用)', () => {
+  it('譯文與原文相同的段落不重建,原始空白保留;有變的段落照常回填', () => {
+    const html = '<p>keep   this\n text</p><p>change me</p>';
+    const { texts, reassemble } = segmentHtml(html, { keepUnchanged: true });
+    expect(reassemble([texts[0], '改了'])).toBe('<p>keep   this\n text</p><p>改了</p>');
   });
 });
