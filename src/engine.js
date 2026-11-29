@@ -12,7 +12,7 @@ import './engine-adapters/browser-shim.js';
 
 import { translateBatch } from '../vendor/shinkansen/shinkansen/lib/gemini.js';
 import { translateGoogleBatch } from '../vendor/shinkansen/shinkansen/lib/google-translate.js';
-import * as OpenCC from 'opencc-js';
+import { getZhTextConvert } from './engine-adapters/zh-convert.js';
 import {
   DEFAULT_SYSTEM_PROMPT,
   DEFAULT_FORBIDDEN_TERMS,
@@ -50,12 +50,11 @@ export const ENGINES = [
   { id: 'opencc', label: 'OpenCC 簡轉繁（免費、零失真，僅簡中來源）' },
 ];
 
-// OpenCC 簡→繁＋台灣慣用詞(等同 Python OpenCC 的 s2twp config)。
-// 轉換設定寫死 cn→twp:所有簡中 feed 場景都用它,有別的需求再開放選項。
-let openccConvert = null;
+// OpenCC 簡→繁＋台灣慣用詞(cn2twp)。走 Shinkansen 核心的轉換鏈(適配層 engine-adapters/zh-convert.js):
+// 上游字典 + 詞語交界修正詞組 + 台灣字形偏好(台 / 了解)+ 中文語境標點。
+// 這支是「純文字」版(標題、作者名);整份 HTML 用 pipeline/opencc-html.js(標點只動文字段落)。
 export function getOpenccConvert() {
-  if (!openccConvert) openccConvert = OpenCC.Converter({ from: 'cn', to: 'twp' });
-  return openccConvert;
+  return getZhTextConvert();
 }
 
 const EMPTY_USAGE = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
@@ -101,7 +100,7 @@ export function buildGeminiSettings(opts = {}) {
  * 回傳形狀統一:{ translations, usage, hadMismatch }。
  *   - gemini:usage 帶真實 token 數
  *   - google:免費,usage token 皆 0,附 chars 供參考
- *   - opencc:本機字典轉換(簡→繁+台灣詞),免網路,usage token 皆 0
+ *   - opencc:本機字典轉換(簡→繁+台灣詞),免網路,usage token 皆 0;輸入視為純文字(HTML 請走 opencc-html)
  *
  * @param {string[]} texts
  * @param {object} opts  engine('gemini'|'google'|'opencc')、targetLanguage、及 buildGeminiSettings 各欄位

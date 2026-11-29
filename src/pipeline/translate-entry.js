@@ -9,7 +9,8 @@
 //   ✗ 不驗:全文抓取(readability)—— 見 full-text(Phase 3b)
 
 import { segmentHtml } from './html-segmenter.js';
-import { translateTexts } from '../engine.js';
+import { translateTexts, getOpenccConvert } from '../engine.js';
+import { openccHtml } from './opencc-html.js';
 
 const EMPTY_USAGE = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
 
@@ -24,13 +25,19 @@ export async function translateEntry(entry, opts = {}) {
   const title = entry.title || '';
   const hasTitle = !!title.trim();
 
-  // OpenCC 是逐字元映射(不動 ASCII/tag),整份 HTML 直轉——涵蓋 code/alt 屬性/JSON-LD,
-  // 對齊被取代的 opencc proxy(整份 XML 直轉)的行為;切段反而會漏掉 SKIP_TAGS 與屬性文字。
+  // OpenCC:本機確定性轉換,不走送翻批次(也不吃 _translate 注入)。
+  // 內文整份 HTML 直轉字典(涵蓋 code/alt 屬性/JSON-LD,對齊被取代的 opencc proxy 整份 XML 直轉;
+  // 切段反而會漏掉 SKIP_TAGS 與屬性文字),標點後處理只動文字段落 —— 理由見 opencc-html.js。
+  if (opts.engine === 'opencc') {
+    const titleTranslated = hasTitle ? getOpenccConvert()(title) : (entry.title ?? null);
+    const contentTranslated = entry.contentHtml ? openccHtml(entry.contentHtml) : (entry.contentHtml ?? null);
+    const chars = (hasTitle ? title.length : 0) + (entry.contentHtml ? entry.contentHtml.length : 0);
+    return { titleTranslated, contentTranslated, usage: { ...EMPTY_USAGE, chars }, hadMismatch: false };
+  }
+
   // Google 翻譯是純文字 MT,不吃 ⟦⟧ 佔位符 → 用 textnode 模式;Gemini 用 block+佔位符。
   const mode = opts.engine === 'google' ? 'textnode' : 'placeholder';
-  const { texts, reassemble } = opts.engine === 'opencc'
-    ? { texts: entry.contentHtml ? [entry.contentHtml] : [], reassemble: (t) => t[0] ?? '' }
-    : segmentHtml(entry.contentHtml || '', { mode });
+  const { texts, reassemble } = segmentHtml(entry.contentHtml || '', { mode });
   const batch = hasTitle ? [title, ...texts] : texts;
 
   if (batch.length === 0) {
