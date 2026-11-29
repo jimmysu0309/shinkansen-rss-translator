@@ -17,7 +17,7 @@
 
 ## 功能特色
 
-- **三引擎**：Gemini（AI 翻譯、品質最佳、需 API 金鑰）＋ Google 翻譯（免費 & 不需金鑰）＋ **OpenCC 簡轉繁**（免費、零失真——本機字典 `cn→twp` 含台灣慣用詞，簡中 feed 免 token，整份 HTML 直轉連 code / 圖片 alt / 作者名都繁化）。可全域或逐 feed 選。
+- **三引擎**：Gemini（AI 翻譯、品質最佳、需 API 金鑰）＋ Google 翻譯（免費 & 不需金鑰）＋ **OpenCC 簡轉繁**（免費、零失真——走 Shinkansen 核心的 `cn→twp` 轉換鏈：台灣慣用詞 + 詞語交界修正（更复杂 → 更複雜，不是更復雜）+ 台灣用字（台、了解）+ 中文語境括號轉全形、彎引號轉「」；簡中 feed 免 token，整份 HTML 直轉連 code / 圖片 alt / 作者名都繁化）。可全域或逐 feed 選。
 - **道地台灣繁中**：內建 Shinkansen 的系統 prompt ＋ 26 條中國用語黑名單（視頻→影片、軟件→軟體…），可在介面編輯。
 - **防漏譯**：段數進出相等的不變量 ＋ 序號標記；結構、圖片、連結保留；尊重 `translate="no"` / `notranslate` 宣告（人名、代碼不送翻）。模型弄壞佔位符時自動修復（壞標記收斂、半殘配對補齊、遺失的圖片 / code 補回），不讓標記碎片出現在譯文；清單、引文裡夾著子區塊的句子整句一起翻，不被切碎。
 - **web 介面**：新增 / 管理 feed、全域設定、用量儀表板、翻譯紀錄，全部在瀏覽器完成。
@@ -55,7 +55,7 @@
 ```
 src/
   engine.js            引擎封裝（去瀏覽器化 + 餵料 + 引擎分派）
-  engine-adapters/     browser-shim（Node 版 chrome.storage 相容層）
+  engine-adapters/     browser-shim（Node 版 chrome.storage 相容層）+ zh-convert（Shinkansen 簡繁轉換鏈的 Node 載入）
   pipeline/            抓取 / 切段回填 / 單篇翻譯 / 編排 / RSS 輸出 / OPML
   db/                  SQLite schema + DAO（settings/feeds/entries/usage/logs/ledger）+ 自動備份
   web/                 Fastify server + public/（單頁分頁式介面）
@@ -65,7 +65,7 @@ src/
   server.js            進入點（開 DB、載 .env、排程、listen）
 deploy/extra-ca.pem    額外信任的根憑證（compose 以 NODE_EXTRA_CA_CERTS 掛入）
 vendor/shinkansen/     Shinkansen 引擎（git submodule）
-test/                  vitest(364 tests)
+test/                  vitest(390 tests)
 ```
 
 ---
