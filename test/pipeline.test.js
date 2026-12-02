@@ -2,6 +2,7 @@
 //
 // 訊號層次:
 //   ✓ parseFeedXml:RSS / Atom 正規化(guid/title/content:encoded/日期)
+//   ✓ parseFeedXml:連結文 url 換本站永久連結、外站連結前置
 //   ✓ processFeed 編排(注入 fake fetch/translate,offline):去重、只翻 pending、記帳、逐篇容錯、304
 //   ✓ translateEntry 整合(需 key):真翻一篇含圖 HTML → 中文 + 圖片保留 + 段數相符
 //   ✗ 不驗:真實網路抓取(部署驗)
@@ -99,6 +100,53 @@ describe('parseFeedXml', () => {
 });
 
 // ─── processFeed 編排(離線,注入 fake)───
+describe('parseFeedXml:連結文(Daring Fireball 型)', () => {
+  const feed = (entryLinks, site = 'https://daringfireball.net/') => `<?xml version="1.0"?>
+    <feed xmlns="http://www.w3.org/2005/Atom"><title>DF</title>
+      <link rel="alternate" type="text/html" href="${site}" />
+      <entry><title>Michael Caine Dies at 93</title><id>tag:df,2026:/linked//6.1</id>
+        ${entryLinks}
+        <content type="html"><![CDATA[<p>Robert Berkvist, writing for The New York Times:</p>]]></content>
+      </entry>
+    </feed>`;
+
+  it('alternate 指外站、related 指本站 → url 用本站永久連結,外站連結前置成第一段', async () => {
+    const { items } = await parseFeedXml(feed(`
+      <link rel="alternate" type="text/html" href="https://www.nytimes.com/2026/12/01/movies/x.html?a=1&amp;b=2" />
+      <link rel="shorturl" type="text/html" href="http://df4.us/xsi" />
+      <link rel="related" type="text/html" href="https://daringfireball.net/linked/2026/12/01/michael-caine-rip" />`));
+    expect(items[0].url).toBe('https://daringfireball.net/linked/2026/12/01/michael-caine-rip');
+    expect(items[0].contentHtml.startsWith(
+      '<p><a href="https://www.nytimes.com/2026/12/01/movies/x.html?a=1&amp;b=2">nytimes.com ↗</a></p>')).toBe(true);
+    expect(items[0].contentHtml).toContain('Robert Berkvist');
+    expect(items[0].guid).toBe('tag:df,2026:/linked//6.1'); // guid 不變 → 不會變成新文章
+  });
+
+  it('本站文章(alternate 就是本站)→ 不動', async () => {
+    const { items } = await parseFeedXml(feed(`
+      <link rel="alternate" type="text/html" href="https://daringfireball.net/2026/12/essay" />
+      <link rel="related" type="text/html" href="https://daringfireball.net/other" />`));
+    expect(items[0].url).toBe('https://daringfireball.net/2026/12/essay');
+    expect(items[0].contentHtml.startsWith('<p>Robert')).toBe(true);
+  });
+
+  it('related 指的不是本站 → 不換(條件收窄,不誤傷別的 feed)', async () => {
+    const { items } = await parseFeedXml(feed(`
+      <link rel="alternate" type="text/html" href="https://www.nytimes.com/x.html" />
+      <link rel="related" type="text/html" href="https://example.org/y" />`));
+    expect(items[0].url).toBe('https://www.nytimes.com/x.html');
+    expect(items[0].contentHtml.startsWith('<p>Robert')).toBe(true);
+  });
+
+  it('RSS 2.0 的 <link> 是純字串 → 不受影響', async () => {
+    const { items } = await parseFeedXml(`<?xml version="1.0"?><rss version="2.0"><channel><title>R</title>
+      <link>https://ex.com/</link><item><title>t</title><guid>g</guid><link>https://other.com/1</link>
+      <description>&lt;p&gt;hi&lt;/p&gt;</description></item></channel></rss>`);
+    expect(items[0].url).toBe('https://other.com/1');
+    expect(items[0].contentHtml).toBe('<p>hi</p>');
+  });
+});
+
 describe('processFeed 編排', () => {
   let ctx, feed;
   const fixedNow = () => 1000;

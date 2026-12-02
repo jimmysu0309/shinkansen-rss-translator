@@ -4,6 +4,7 @@
 //
 // 訊號層次:
 //   ✓ parseFeedXml:把各種 feed 格式正規化成統一 item 形狀(guid/title/url/author/contentHtml/published_at/categories)
+//   ✓ 「連結文」(Atom alternate 指外站、related 指本站,如 Daring Fireball)→ url 用本站永久連結,外站連結前置到內文
 //   ✓ fetchFeed:304 Not Modified → 不重抓;回傳新的 etag/last-modified
 //   ✗ 不驗:真實網路(整合/部署階段驗);單元測試用注入的 fetch
 
@@ -23,6 +24,8 @@ const parser = new Parser({
       ['media:thumbnail', 'mediaThumbnail', { keepArray: true }],
       // rss-parser 只解 RSS 的 <category>,Atom 的 <category term="…"/> 不解 → 自己撈
       ['category', 'categoryRaw', { keepArray: true }],
+      // Atom 的全部 <link>(rss-parser 只留 alternate 那條到 item.link)→ 給 pickLinked 找 rel="related"
+      ['link', 'linksRaw', { keepArray: true }],
     ],
   },
 });
@@ -93,13 +96,46 @@ function pickCategories(item) {
   return out;
 }
 
-function normalizeItem(item) {
+// 「連結文」(linked list):Daring Fireball 這類站的短評,Atom 把被評論的外站網址放在
+// rel="alternate"(→ item.link),自己的永久連結放在 rel="related"。照原樣用 item.link 的話,
+// 下游(Miniflux / JReader)的來源網域全變成 nytimes.com 之類,開原文也開不到作者那篇。
+// 判斷條件刻意收窄:related 跟 feed 自己的網站同網域、alternate 不同網域,才換;
+// 外站網址不丟,前置成內文第一段(很多連結文的內文本身不含那條連結,標題才是)。
+//   2026-12-02 起;已入庫的舊文章不追溯(入庫時決定 url)。
+function hostOf(u) {
+  try { return new URL(u).hostname.replace(/^www\./i, '').toLowerCase(); } catch { return null; }
+}
+
+function escAttr(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+}
+
+function pickLinked(item, siteHost) {
+  const alt = item.link;
+  if (!siteHost || typeof alt !== 'string' || hostOf(alt) === siteHost) return null;
+  const links = Array.isArray(item.linksRaw) ? item.linksRaw : [];
+  for (const l of links) {
+    const a = l && l.$;
+    if (a && a.rel === 'related' && typeof a.href === 'string' && hostOf(a.href) === siteHost) {
+      return { url: a.href, external: alt };
+    }
+  }
+  return null;
+}
+
+export function linkedPrefix(external) {
+  return `<p><a href="${escAttr(external)}">${escAttr(hostOf(external) || external)} ↗</a></p>\n`;
+}
+
+function normalizeItem(item, siteHost) {
+  const linked = pickLinked(item, siteHost);
+  const content = pickContentHtml(item);
   return {
     guid: item.guid || item.id || item.link || null,
     title: item.title || '',
-    url: item.link || null,
+    url: linked ? linked.url : (item.link || null),
     author: pickAuthor(item),
-    contentHtml: pickContentHtml(item),
+    contentHtml: linked ? linkedPrefix(linked.external) + content : content,
     image_url: pickImage(item),
     published_at: toEpoch(item),
     categories: pickCategories(item),
@@ -111,7 +147,7 @@ export async function parseFeedXml(xml) {
   const feed = await parser.parseString(xml);
   return {
     title: feed.title || '',
-    items: (feed.items || []).map(normalizeItem),
+    items: (feed.items || []).map((it) => normalizeItem(it, hostOf(feed.link))),
   };
 }
 
