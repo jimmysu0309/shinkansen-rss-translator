@@ -94,6 +94,24 @@ describe('預設 prompt 升級遷移', () => {
     expect(c.settings.get('systemPrompt')).toBeUndefined(); // 已刪 → 落回新預設
   });
 
+  it('存的是 Shinkansen v2.7.12 以前的專有名詞規則(未客製)→ 開機刪除,v2.7.15 新規則生效', async () => {
+    const { DEFAULT_SYSTEM_PROMPT } = await import('../src/engine.js');
+    // 舊字面值凍結快照(v2.7.12 的重要規則 3);新版改成「預設保留 + 三種例外」
+    const OLD_RULE = `3. 專有名詞保留：所有西方人名、組織名、書籍/電影/作品原名、縮寫（如 AI, F1, PTSD）以及首字母大寫的專有名詞（如 Taylor Swift）一律保留英文原文。
+   - 唯一的例外：國家、城市與地理位置必須翻譯為標準台灣譯名（如 Israel → 以色列， London → 倫敦）。
+`;
+    const start = DEFAULT_SYSTEM_PROMPT.indexOf('3. 專有名詞保留：');
+    const end = DEFAULT_SYSTEM_PROMPT.indexOf('</critical_rules>');
+    expect(start).toBeGreaterThan(-1);
+    expect(DEFAULT_SYSTEM_PROMPT.slice(start, end)).toContain('例外三'); // 引擎已是新規則
+    const oldDefault = DEFAULT_SYSTEM_PROMPT.slice(0, start) + OLD_RULE + DEFAULT_SYSTEM_PROMPT.slice(end);
+    expect(oldDefault).not.toBe(DEFAULT_SYSTEM_PROMPT);
+    const c = createDb(':memory:');
+    c.settings.set('systemPrompt', oldDefault);
+    buildServer(c, {});
+    expect(c.settings.get('systemPrompt')).toBeUndefined();
+  });
+
   it('真的客製過的 prompt 不動', () => {
     const c = createDb(':memory:');
     c.settings.set('systemPrompt', '我的自訂翻譯風格:一律文言文');
