@@ -4,6 +4,7 @@
 //   ✓ 詞語交界修正詞組(ZhConvertFix)生效:更复杂 / 百年历史 / 我系统 不被左詞組吃字(这只是开始為回歸測試)
 //   ✓ 對照組(头发上 / 这只猫)沒被修正詞組改壞
 //   ✓ 台灣字形偏好:台 不轉 臺、了解 不轉 瞭解(瞭望 / 明瞭 不動)
+//   ✓ 本地用字修正:克制 不轉 剋制(剋星 / 相剋 / 剋扣 不動)
 //   ✓ 純文字標點:中文語境括號 → 全形、彎引號 → 「」;f(x) 原樣
 //   ✓ 整份 HTML:段落文字的標點轉、屬性值 / 網址 / code 裡的括號不動;沒有可轉標點時原字串返還
 //   ✓ SANITY 鎖:同一份上游 chain 拿掉 ZhConvertFix 會轉錯 → 證明上面的斷言真的在驗修正詞組
@@ -49,6 +50,18 @@ describe('OpenCC × 台灣字形偏好', () => {
     expect(await occ('了解')).toBe('了解');
     expect(await occ('一目了然')).toBe('一目瞭然');
     expect(await occ('瞭望台')).toBe('瞭望台');
+  });
+  it('克制 → 克制(不是剋制);剋星 / 相剋 / 剋扣 照舊', async () => {
+    expect(await occ('学会克制')).toBe('學會克制');
+    expect(await occ('他克制不住自己')).toBe('他克制不住自己');
+    expect(await occ('无法克制')).toBe('無法克制');
+    expect(await occ('克星')).toBe('剋星');
+    expect(await occ('相生相克')).toBe('相生相剋');
+    expect(await occ('克扣工资')).toBe('剋扣工資');
+    expect(await occ('克服困难')).toBe('克服困難');
+  });
+  it('克制:整份 HTML 路徑也修(內文走 getZhDictConvert)', () => {
+    expect(openccHtml('<p>一边突破极限，一边学会克制</p>')).toBe('<p>一邊突破極限，一邊學會克制</p>');
   });
 });
 
