@@ -4,6 +4,7 @@
 //
 // 訊號層次:
 //   ✓ parseFeedXml:把各種 feed 格式正規化成統一 item 形狀(guid/title/url/author/contentHtml/published_at/categories)
+//   ✓ 文章沒署名時退用 Atom 頻道層 <author><name>(RSS 頻道的 webMaster / managingEditor 不退用)
 //   ✓ 「連結文」(Atom alternate 指外站、related 指本站,如 Daring Fireball)→ url 用本站永久連結,外站連結前置到內文
 //   ✓ fetchFeed:304 Not Modified → 不重抓;回傳新的 etag/last-modified
 //   ✗ 不驗:真實網路(整合/部署階段驗);單元測試用注入的 fetch
@@ -18,6 +19,8 @@ const MAX_XML_BYTES = 10 * 1024 * 1024;
 const parser = new Parser({
   // 讓 content:encoded(全文)與 Media RSS 的圖片欄位可取用
   customFields: {
+    // Atom 頻道層 <author>:文章沒署名時的保底(見 pickFeedAuthor)
+    feed: [['author', 'feedAuthor']],
     item: [
       ['content:encoded', 'contentEncoded'],
       ['media:content', 'mediaContent', { keepArray: true }],
@@ -48,6 +51,19 @@ function pickAuthor(item) {
   // 優先 creator(人名),退 author;非字串(多作者物件等罕見形狀)不猜,回 null。
   const v = item.creator || item.author;
   return typeof v === 'string' && v.trim() ? v.trim() : null;
+}
+
+// 頻道層作者:文章自己沒署名時的保底(2026-12-09 起)。直接訂閱來源時,Miniflux 會自己退用
+// 頻道作者;經過本服務轉一手後頻道作者不見,沒署名的文章作者欄就變空白(晚點的長報導常沒署名)。
+// 只認 Atom 的 <author><name>…</name></author>(解出來是物件)。RSS 2.0 頻道層沒有作者欄,
+// 只有 webMaster / managingEditor 這類信箱(RSSHub 的是 contact@rsshub.app),拿來當作者是錯的,
+// 所以字串形狀一律不收。
+//   ※ 已入庫且作者為空的舊文章,來源 feed 還列著的話重抓時會由 backfillAuthor 補上,不必重翻。
+function pickFeedAuthor(feed) {
+  const a = feed && feed.feedAuthor;
+  if (!a || typeof a !== 'object') return null;
+  const n = Array.isArray(a.name) ? a.name[0] : a.name;
+  return typeof n === 'string' && n.trim() ? n.trim() : null;
 }
 
 // 封面圖:很多來源(The Atlantic、多數 WordPress 站)把封面掛在文章本體「外面」的
@@ -127,14 +143,14 @@ export function linkedPrefix(external) {
   return `<p><a href="${escAttr(external)}">${escAttr(hostOf(external) || external)} ↗</a></p>\n`;
 }
 
-function normalizeItem(item, siteHost) {
+function normalizeItem(item, siteHost, feedAuthor = null) {
   const linked = pickLinked(item, siteHost);
   const content = pickContentHtml(item);
   return {
     guid: item.guid || item.id || item.link || null,
     title: item.title || '',
     url: linked ? linked.url : (item.link || null),
-    author: pickAuthor(item),
+    author: pickAuthor(item) || feedAuthor,
     contentHtml: linked ? linkedPrefix(linked.external) + content : content,
     image_url: pickImage(item),
     published_at: toEpoch(item),
@@ -145,9 +161,10 @@ function normalizeItem(item, siteHost) {
 /** 純函式:解析 feed XML 字串 → { title, items[] } */
 export async function parseFeedXml(xml) {
   const feed = await parser.parseString(xml);
+  const feedAuthor = pickFeedAuthor(feed);
   return {
     title: feed.title || '',
-    items: (feed.items || []).map((it) => normalizeItem(it, hostOf(feed.link))),
+    items: (feed.items || []).map((it) => normalizeItem(it, hostOf(feed.link), feedAuthor)),
   };
 }
 

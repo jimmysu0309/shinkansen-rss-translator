@@ -62,6 +62,33 @@ describe('parseFeedXml', () => {
     expect(a.items[0].author).toBe('Emma Roth');
   });
 
+  it('作者保底:文章沒署名 → 退用 Atom 頻道層 author;有署名的不被蓋掉', async () => {
+    // 形狀取自 RSSHub 的 Atom 輸出(晚點):頻道層 <author><name>,長報導的 entry 沒有 author
+    const atom = `<?xml version="1.0"?>
+      <feed xmlns="http://www.w3.org/2005/Atom"><title>晚点 - 最新报道</title>
+        <author><name>晚点</name></author>
+        <entry><title>沒署名</title><id>latepost-1</id></entry>
+        <entry><title>有署名</title><id>latepost-2</id><author><name>李梓楠</name></author></entry>
+      </feed>`;
+    const a = await parseFeedXml(atom);
+    expect(a.items[0].author).toBe('晚点');
+    expect(a.items[1].author).toBe('李梓楠');
+  });
+
+  it('作者保底:RSS 頻道的 webMaster / managingEditor / 字串 author 不當作者(仍回 null)', async () => {
+    const rss = `<?xml version="1.0"?>
+      <rss version="2.0">
+        <channel><title>R</title>
+          <webMaster>contact@rsshub.app (RSSHub)</webMaster>
+          <managingEditor>editor@example.com</managingEditor>
+          <author>someone@example.com</author>
+          <item><title>沒作者</title><guid>r1</guid></item>
+        </channel>
+      </rss>`;
+    const r = await parseFeedXml(rss);
+    expect(r.items[0].author).toBe(null);
+  });
+
   it('封面圖:Atom media:content(無 type,靠副檔名)/ RSS enclosure / media:thumbnail 都撈得到', async () => {
     const atom = `<?xml version="1.0"?>
       <feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/"><title>A</title>

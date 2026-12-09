@@ -30,6 +30,7 @@
 - **保留封面圖**：很多來源（The Atlantic、多數 WordPress 站）把封面掛在文章本體外的 `media:content` / `media:thumbnail` / `enclosure`，內文一張圖都沒有。這些圖會被撈進 `image_url`，輸出時前置成 hero（內文已有同圖、或開頭就有圖的圖輯類文章則不重複加），下游閱讀器與稍後讀服務都拿得到圖。
 - **電子報原文連結**：email 轉成的 feed（如 LetterFeed）每篇沒有網址時，從信件內容認出網站上的原文網址當 `<link>`（目前認得 Substack，個人 token 一律去掉），閱讀器按「開原文」能直接開；認不得的才退回「來源 feed 網址 + #guid」。
 - **連結文用作者的永久連結**：Daring Fireball 這類「連結文」(Atom 的 alternate 指外站、related 指本站)，文章網址改用本站永久連結，被評論的外站網址前置成內文第一段，閱讀器的來源網域不會變成 nytimes.com 之類。
+- **沒署名的文章退用頻道作者**：文章本身沒有作者時，改用來源 Atom feed 頻道層的 `<author>`（多半是媒體名稱），作者欄不會變空白。RSS 頻道的 `webMaster` / `managingEditor` 是信箱，不會拿來當作者。
 - **依分類排除文章**：綜合 feed 裡混有另外單獨訂閱的子專欄時（例：The Verge 主 feed 內含 Installer / The Stepback / Optimizer 電子報），在編輯面板「**排除分類**」填分類名（逗號分隔），RSS / Atom 的 `<category>` 完全相符（不分大小寫）的文章**入庫前就丟掉**——不翻譯、不燒 token、輸出也不會出現。已入庫的舊文章不追溯。
 - **排程**：cron 定期自動處理所有啟用中的 feed。
 - **conditional GET**：etag / last-modified，未更新不重抓；XML 解析失敗（上游偶發截斷回應）自動隔 3 秒重抓一次。
@@ -66,7 +67,7 @@ src/
   server.js            進入點（開 DB、載 .env、排程、listen）
 deploy/extra-ca.pem    額外信任的根憑證（compose 以 NODE_EXTRA_CA_CERTS 掛入）
 vendor/shinkansen/     Shinkansen 引擎（git submodule）
-test/                  vitest(395 tests)
+test/                  vitest(397 tests)
 ```
 
 ---
