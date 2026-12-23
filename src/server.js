@@ -16,6 +16,7 @@ import { createDb } from './db/index.js';
 import { backupDb } from './db/backup.js';
 import { buildServer, registerStatic, DEFAULT_LOG_RETENTION_DAYS, DEFAULT_POLL_CRON } from './web/server.js';
 import { processAllFeeds, pruneLogs } from './pipeline/run.js';
+import { createUsageSync } from './usage-sync.js';
 
 // 載入 .env(沒有也不報錯)—— 只為 PORT / DB_PATH / 初始 POLL_CRON
 const envPath = fileURLToPath(new URL('../.env', import.meta.url));
@@ -27,6 +28,7 @@ const PORT = Number(process.env.PORT) || 8088;
 if (!existsSync(dirname(DB_PATH))) mkdirSync(dirname(DB_PATH), { recursive: true });
 
 const ctx = createDb(DB_PATH);
+const usageSync = createUsageSync(ctx);
 
 const retention = () => ctx.settings.get('logRetentionDays', DEFAULT_LOG_RETENTION_DAYS);
 const resolveKey = () => ctx.settings.get('apiKey', '');
@@ -56,6 +58,7 @@ function applyPollCron(cronStr) {
 // buildServer 需要 onPollCronChange(設定頁改頻率時即時重排)
 const app = buildServer(ctx, {
   logger: true,
+  usageSync,
   onPollCronChange: applyPollCron,
   authPassword: process.env.AUTH_PASSWORD || '',
   // 閱讀器訂閱用的網址前綴(例:與 Miniflux 同一個 Docker 網路時設 http://shinkansen-rss:8088)。
@@ -78,6 +81,9 @@ cron.schedule('30 3 * * *', () => {
   const n = pruneLogs(ctx, retention());
   if (n) app.log.info(`每日清理:刪除 ${n} 筆過期 log`);
 });
+
+// 用量上傳:每分鐘看一次有沒有待送的紀錄(沒連結伺服器時直接返回,不連線)
+cron.schedule('* * * * *', () => usageSync.tick());
 
 // 每日 04:00 自動備份 DB 到 data/backups/(留 7 份輪替)
 cron.schedule('0 4 * * *', async () => {

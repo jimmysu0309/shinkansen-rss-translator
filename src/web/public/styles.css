@@ -258,6 +258,16 @@ th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
 th.sortable:hover { color: var(--fg); }
 th.sorted { color: var(--accent); }
 
+/* 跨裝置用量(收合卡片) */
+#usage-sync { margin-top: 14px; }
+#usage-sync summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--accent); }
+#usage-sync a { color: var(--accent); text-decoration: underline; }
+#us-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin-top: 12px; }
+#us-form label, #us-form .hint, #us-form .actions { margin: 0; }
+#us-form .actions { flex-wrap: wrap; }
+#us-result:empty { display: none; }
+#us-result.bad { color: var(--danger); font-weight: 600; }
+
 /* ─── Toast ─── */
 .toast {
   position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%) translateY(20px);

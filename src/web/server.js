@@ -24,6 +24,7 @@ import { costForUsage, MODEL_PRICING } from '../pricing.js';
 import { feedsToOpml, parseOpml } from '../pipeline/opml.js';
 import { normalizeExcludeCategories } from '../pipeline/category-filter.js';
 import { APP_VERSION } from '../version.js';
+import { createUsageSync, UsageSyncError, USAGE_SYNC_KEYS } from '../usage-sync.js';
 
 export { APP_VERSION }; // 沿用舊匯出點(版本號單一資料源已移到 src/version.js)
 
@@ -52,7 +53,7 @@ export const SELECTABLE_MODELS = [
 ];
 
 // 儲存於 settings 表、但不可透過 GET /api/settings 回傳的敏感鍵
-const SECRET_KEYS = new Set(['apiKey']);
+const SECRET_KEYS = new Set(['apiKey', ...USAGE_SYNC_KEYS]);
 
 // PUT /api/settings 只收這些鍵(白名單):擋垃圾鍵污染 settings 表、匯入亂檔時只取認得的欄位
 const SETTING_KEYS = new Set([
@@ -613,6 +614,29 @@ export function buildServer(ctx, opts = {}) {
     reply.header('content-disposition', 'attachment; filename="shinkansen-feed-usage.csv"');
     reply.header('content-type', 'text/csv; charset=utf-8');
     return '﻿' + header + '\n' + lines.join('\n');
+  });
+
+  // ─── 用量上傳到 Shinkansen Usage 伺服器(src/usage-sync.js)───
+  // server.js 傳入同一個實例(排程與 API 共用「同時只跑一輪」的鎖);測試沒傳就自建
+  const usageSync = opts.usageSync || createUsageSync(ctx);
+  app.get('/api/usage-sync', async () => usageSync.status());
+  app.put('/api/usage-sync', async (req, reply) => {
+    try {
+      await usageSync.connect(req.body || {});
+    } catch (err) {
+      if (err instanceof UsageSyncError) return reply.code(400).send({ error: err.message });
+      throw err;
+    }
+    usageSync.syncNow().catch(() => {}); // 背景送,紀錄多時不讓請求等;錯誤記進狀態
+    return usageSync.status();
+  });
+  app.post('/api/usage-sync/run', async () => {
+    await usageSync.syncNow().catch(() => {}); // 錯誤由 status 帶回
+    return usageSync.status();
+  });
+  app.delete('/api/usage-sync', async () => {
+    usageSync.disconnect();
+    return usageSync.status();
   });
 
   // 清空用量紀錄

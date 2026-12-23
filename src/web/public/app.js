@@ -37,7 +37,7 @@ $$('.tab').forEach(tab => tab.addEventListener('click', () => {
   $$('.panel').forEach(p => p.classList.remove('active'));
   tab.classList.add('active');
   $(`#tab-${tab.dataset.tab}`).classList.add('active');
-  if (tab.dataset.tab === 'usage') loadUsage();
+  if (tab.dataset.tab === 'usage') { loadUsage(); loadUsageSync(); }
   if (tab.dataset.tab === 'feeds') loadFeeds();
   if (tab.dataset.tab === 'logs') loadLogs();
 }));
@@ -656,12 +656,81 @@ $('#export-csv').addEventListener('click', () => {
 
 // 清除用量紀錄
 $('#clear-usage').addEventListener('click', async () => {
-  if (!confirm('確定清除所有用量紀錄?此動作無法復原。')) return;
+  if (!confirm('確定清除所有用量紀錄?此動作無法復原。' + (usageSyncStatus?.connected ? '\n已上傳到用量伺服器的紀錄會留著,還沒上傳的不會再上傳。' : ''))) return;
   try {
     const r = await api('DELETE', '/api/usage');
     toast(`已清除 ${r.deleted} 筆用量紀錄`);
     loadUsage();
   } catch (e) { toast('清除失敗:' + e.message); }
+});
+
+// ─── 跨裝置用量(上傳到 Shinkansen Usage 伺服器)───
+let usageSyncStatus = null;
+let usageSyncTimer = null;
+
+function usageSyncText(st) {
+  if (!st.connected) return '';
+  if (st.error) return `上傳失敗，還有 ${st.pending} 筆未上傳，稍後會自動重試。${st.error}`;
+  if (st.pending) return `已連結，${st.pending} 筆待上傳`;
+  return '已連結' + (st.lastSuccessAt ? `，上次上傳：${fmtTime(st.lastSuccessAt)}` : '');
+}
+
+function renderUsageSync(st) {
+  usageSyncStatus = st;
+  $('#us-summary').textContent = !st.connected ? '未連結' : st.error ? '上傳失敗' : '已連結';
+  $('#us-connect').textContent = st.connected ? '更新設定' : '連結';
+  $('#us-now').hidden = $('#us-disconnect').hidden = $('#us-page').hidden = !st.connected;
+  if (st.connected) $('#us-page').href = st.url; // 伺服器端正規化過,只會是 http(s)
+  $('#us-token').placeholder = st.connected ? '留空 = 不變更' : '架設伺服器時設定的 USAGE_TOKEN';
+  $('#us-result').textContent = usageSyncText(st);
+  $('#us-result').classList.toggle('bad', !!st.error);
+  // 還在上傳時每 2 秒更新一次進度(只動狀態列,不碰使用者正在填的欄位)
+  clearTimeout(usageSyncTimer);
+  if (st.connected && st.pending && !st.error && $('#tab-usage').classList.contains('active')) {
+    usageSyncTimer = setTimeout(async () => {
+      try { renderUsageSync(await api('GET', '/api/usage-sync')); } catch { /* 下次進分頁再載 */ }
+    }, 2000);
+  }
+}
+
+function fillUsageSync(st) {
+  $('#us-url').value = st.url;
+  $('#us-token').value = '';
+  $('#us-name').value = st.deviceName || 'Shinkansen-Feed';
+  $('#us-share').checked = st.shareUrl;
+  renderUsageSync(st);
+}
+
+async function loadUsageSync() {
+  try { fillUsageSync(await api('GET', '/api/usage-sync')); }
+  catch (e) { toast('載入跨裝置用量失敗:' + e.message); }
+}
+
+$('#us-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const btn = $('#us-connect');
+  btn.disabled = true;
+  try {
+    fillUsageSync(await api('PUT', '/api/usage-sync', {
+      url: $('#us-url').value, token: $('#us-token').value,
+      deviceName: $('#us-name').value, shareUrl: $('#us-share').checked,
+    }));
+  } catch (err) {
+    clearTimeout(usageSyncTimer); // 別讓進度更新蓋掉錯誤訊息
+    $('#us-result').textContent = err.message;
+    $('#us-result').classList.add('bad');
+  } finally { btn.disabled = false; }
+});
+
+$('#us-now').addEventListener('click', async () => {
+  try { renderUsageSync(await api('POST', '/api/usage-sync/run')); }
+  catch (e) { toast('上傳失敗:' + e.message); }
+});
+
+$('#us-disconnect').addEventListener('click', async () => {
+  if (!confirm('要解除與用量伺服器的連結嗎?\n已上傳的資料會留在伺服器上。')) return;
+  try { fillUsageSync(await api('DELETE', '/api/usage-sync')); }
+  catch (e) { toast('解除連結失敗:' + e.message); }
 });
 
 // ─── 紀錄(Log)───

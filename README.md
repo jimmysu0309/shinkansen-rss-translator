@@ -23,6 +23,7 @@
 - **web 介面**：新增 / 管理 feed、全域設定、用量儀表板、翻譯紀錄，全部在瀏覽器完成。
 - **OPML 匯入 / 匯出**：批次搬入來源、批次輸出譯後 feed 給 Miniflux 訂閱。
 - **用量統計**：費用（USD，可自訂各模型單價）、token、快取命中率、每日費用圖、逐 feed 與逐筆明細、CSV 匯出、一鍵清除。
+- **跨裝置用量**（選用）：把用量上傳到你自己架設的 [Shinkansen Usage](https://github.com/jimmysu0309/Shinkansen-Usage) 伺服器，跟各裝置的 Shinkansen 擴充功能合在一起看。沒設定就不會有任何連線。
 - **翻譯紀錄（Log）**：抓取 / 翻譯 / 錯誤事件紀錄，可依等級 / 類別 / **時間範圍（從/到精確到分 ＋ 日/週/月快捷）**過濾、**關鍵字搜尋**（訊息 / 細節 / feed 標題）、CSV 匯出（套用同一組過濾）、設定保留天數（預設 7 天）、一鍵清除。
 - **失敗透明化**：feed 卡片的「N 失敗」badge 可點開，逐篇列出失敗文章的日期、標題與完整錯誤訊息；每條可「清除」放棄翻譯（RSS 改出原文、不再重試）。
 - **失敗自動重試**：翻譯失敗（Google 翻譯 429 限流、Gemini 額度 / 逾時、網路）的文章會在之後的刷新自動重試——間隔逐次拉長（10 分鐘 → 1 小時 → 4 小時 → 12 小時），單篇最多試 5 次，每 feed 每輪最多重試 3 篇；用完次數才留在失敗清單等人工處理。
@@ -63,11 +64,12 @@ src/
   web/                 Fastify server + public/（單頁分頁式介面）
   cli/translate.js     命令列單次翻譯（`npm run translate`，讀 .env 的 GEMINI_API_KEY）
   pricing.js           token 用量換算美元（單價表沿用 vendor 的 model-pricing.js）
+  usage-sync.js        用量上傳到 Shinkansen Usage 伺服器（選用）
   version.js           版本字串單一來源（頁面顯示 + 抓取 user-agent 共用）
   server.js            進入點（開 DB、載 .env、排程、listen）
 deploy/extra-ca.pem    額外信任的根憑證（compose 以 NODE_EXTRA_CA_CERTS 掛入）
 vendor/shinkansen/     Shinkansen 引擎（git submodule）
-test/                  vitest(399 tests)
+test/                  vitest(425 tests)
 ```
 
 ---
@@ -99,7 +101,7 @@ npm start
 跑測試：
 
 ```bash
-npm test          # 352 tests；有設 GEMINI_API_KEY 才會跑真打 API 的整合測試
+npm test          # 425 tests；有設 GEMINI_API_KEY 才會跑真打 API 的整合測試
 ```
 
 ---
@@ -185,6 +187,10 @@ http://shinkansen-rss:8088/rss/<feedId>
 - **全部重譯**：編輯面板的「**全部重譯**」把該 feed 所有文章（含已翻）重翻一次——改模型 / prompt / 抓全文設定後套用（會重新花 token；手動重譯不受重翻保險絲限制，但仍受每日 token 預算限制）。
 - **看到紅色橫幅「已達每日 token 預算」**：過去 24 小時用量到了設定頁的預算，Gemini 翻譯已暫停（文章保持待翻、不會遺失）。先到「用量」分頁看是哪個 feed 在燒——流量真的變大就到設定頁調高預算（即時恢復），不是的話到「紀錄」分頁搜「保險絲」或同一標題是否反覆出現「已翻譯」。
 - **用量**：費用、token、快取命中率、每日圖、逐 feed 統計、逐筆明細（**每頁 50 筆分頁**）、「重新整理」、CSV 匯出、清除。
+- **跨裝置用量**：「用量」分頁最下方展開「跨裝置用量」，填入伺服器網址、存取 token（架設時設定的 `USAGE_TOKEN`）與裝置名稱，按「連結」。既有紀錄會一併上傳，之後新的用量約一分鐘內自動送出；連不上時紀錄留在本機，稍後自動重試。
+  - 會上傳時間、網域、模型、token 數（Google 翻譯為字元數）與估算費用；勾選「同時上傳文章網址與標題」才會包含這兩項。API 金鑰、原文與譯文不會上傳，OpenCC 沒有費用也不上傳。
+  - token 存在伺服器本機的 SQLite，不會顯示在介面，也不在匯出的備份 JSON 裡（換機要重新連結）。
+  - 在這裡按「清除」只清本機紀錄，已上傳的要到伺服器網頁刪除。
 - **紀錄**：抓取 / 翻譯 / 錯誤事件，可依等級 / 類別 / 時間範圍（從/到 ＋ 日/週/月快捷 ＋「現在時間」）過濾、關鍵字搜尋、**每頁 50 筆分頁**、CSV 匯出（套用同一組過濾）、清除、設定保留天數。
 
 ---

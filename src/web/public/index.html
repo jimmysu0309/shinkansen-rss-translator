@@ -191,6 +191,32 @@
         </div>
       </div>
       <p class="hint" id="u-pending-note"></p>
+
+      <details class="card" id="usage-sync">
+        <summary>跨裝置用量<small class="hint-inline" id="us-summary"></small></summary>
+        <p class="hint">把這裡的用量上傳到你自己架設的 <a href="https://github.com/jimmysu0309/Shinkansen-Usage" target="_blank" rel="noopener">Shinkansen Usage</a> 伺服器，跟各裝置的 Shinkansen 一起看。會上傳時間、網域、模型、token 數與估算費用；API 金鑰、原文與譯文不會上傳。OpenCC 沒有費用，不上傳。</p>
+        <form id="us-form">
+          <label>伺服器網址
+            <input type="text" id="us-url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://shinkansen-usage.example.workers.dev">
+          </label>
+          <div class="grid2">
+            <label>存取 token
+              <input type="password" id="us-token" autocomplete="off">
+            </label>
+            <label>裝置名稱
+              <input type="text" id="us-name" maxlength="64" autocomplete="off">
+            </label>
+          </div>
+          <label class="checkbox-label"><input type="checkbox" id="us-share"> 同時上傳文章網址與標題</label>
+          <p class="hint" id="us-result" role="status"></p>
+          <div class="actions">
+            <button type="submit" id="us-connect" class="primary">連結</button>
+            <button type="button" id="us-now" class="ghost" hidden>立即上傳</button>
+            <button type="button" id="us-disconnect" class="danger" hidden>解除連結</button>
+            <a id="us-page" target="_blank" rel="noopener" hidden>打開伺服器網頁</a>
+          </div>
+        </form>
+      </details>
     </section>
 
     <!-- ═══ 紀錄 ═══ -->

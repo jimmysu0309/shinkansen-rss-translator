@@ -5,6 +5,7 @@
 //
 // better-sqlite3 是同步 API(無 await),對這種低併發、單程序的 feed 伺服器最單純。
 
+import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { SCHEMA_SQL } from './schema.js';
 
@@ -59,8 +60,19 @@ function migrate(db) {
   if (!feedCols.has('exclude_categories')) {
     db.exec('ALTER TABLE feeds ADD COLUMN exclude_categories TEXT');
   }
+  // 用量上傳(src/usage-sync.js):舊紀錄補上傳 id
+  const usageCols = new Set(db.pragma('table_info(usage)').map((c) => c.name));
+  if (!usageCols.has('chars')) db.exec('ALTER TABLE usage ADD COLUMN chars INTEGER NOT NULL DEFAULT 0');
+  if (!usageCols.has('uid')) db.exec('ALTER TABLE usage ADD COLUMN uid TEXT');
+  if (!usageCols.has('synced')) db.exec('ALTER TABLE usage ADD COLUMN synced INTEGER NOT NULL DEFAULT 0');
+  db.exec('UPDATE usage SET uid = lower(hex(randomblob(16))) WHERE uid IS NULL');
+  // 不放 SCHEMA_SQL:那段先於 migrate 執行,舊 DB 還沒有 synced 欄位會直接炸
+  db.exec('CREATE INDEX IF NOT EXISTS idx_usage_unsynced ON usage(id) WHERE synced = 0');
   migrateRetiredModels(db);
 }
+
+// 免費引擎記進 usage.model 的固定字串(Gemini 記實際模型 id)
+export const FREE_USAGE_MODELS = { google: 'google-translate', opencc: 'opencc-s2twp' };
 
 // 退出選單的模型 ID → 接替模型(對齊 vendor storage.js 的 migrateGemini3xFlashModelIfNeeded,
 // 但本專案的設定在 SQLite,不走 chrome.storage,故在這裡自行改寫)。
@@ -394,9 +406,21 @@ function makeEntriesDao(db) {
 // ─── usage(用量,單一資料源)─────────────────────────────────
 function makeUsageDao(db) {
   const insert = db.prepare(`
-    INSERT INTO usage (ts, feed_id, entry_id, model, input_tokens, output_tokens, cached_tokens)
-    VALUES (@ts, @feed_id, @entry_id, @model, @input_tokens, @output_tokens, @cached_tokens)
+    INSERT INTO usage (ts, feed_id, entry_id, model, input_tokens, output_tokens, cached_tokens, chars, uid, synced)
+    VALUES (@ts, @feed_id, @entry_id, @model, @input_tokens, @output_tokens, @cached_tokens, @chars, @uid, @synced)
   `);
+  // 待上傳(舊到新)
+  const unsyncedRows = db.prepare(`
+    SELECT u.id, u.uid, u.ts, u.model, u.input_tokens, u.output_tokens, u.cached_tokens, u.chars,
+           f.source_url, e.title AS entry_title, e.url AS entry_url
+    FROM usage u
+    LEFT JOIN feeds f   ON f.id = u.feed_id
+    LEFT JOIN entries e ON e.id = u.entry_id
+    WHERE u.synced = 0 ORDER BY u.id LIMIT ?
+  `);
+  const unsyncedCount = db.prepare('SELECT COUNT(*) n FROM usage WHERE synced = 0');
+  const setSynced = db.prepare('UPDATE usage SET synced = 1 WHERE id IN (SELECT value FROM json_each(?))');
+  const resetSynced = db.prepare('UPDATE usage SET synced = (model IS ?)');
   const statsRange = db.prepare(`
     SELECT COUNT(*) calls,
            COALESCE(SUM(input_tokens),0)  input_tokens,
@@ -436,7 +460,23 @@ function makeUsageDao(db) {
         input_tokens: usage.inputTokens ?? 0,
         output_tokens: usage.outputTokens ?? 0,
         cached_tokens: usage.cachedTokens ?? 0,
+        chars: usage.chars ?? 0,
+        uid: randomUUID(),
+        synced: model === FREE_USAGE_MODELS.opencc ? 1 : 0, // OpenCC 沒有用量可言,不上傳
       });
+    },
+    getUnsynced(limit) {
+      return unsyncedRows.all(limit);
+    },
+    countUnsynced() {
+      return unsyncedCount.get().n;
+    },
+    markSynced(ids) {
+      setSynced.run(JSON.stringify(ids));
+    },
+    /** 全部重新排入上傳(OpenCC 除外) */
+    markAllUnsynced() {
+      resetSynced.run(FREE_USAGE_MODELS.opencc);
     },
     getStats({ from = 0, to = Number.MAX_SAFE_INTEGER } = {}) {
       return statsRange.get({ from, to });

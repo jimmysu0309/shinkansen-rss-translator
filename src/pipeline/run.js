@@ -11,6 +11,7 @@
 //   ✓ 翻譯失敗:退避後自動重試 → 上限 MAX_TRANSLATE_ATTEMPTS 次後留在 error 等人工
 //   ✗ 不驗:真實網路 / 真實 Gemini(用注入的 fake;真實走整合測試 / 部署)
 
+import { FREE_USAGE_MODELS } from '../db/index.js';
 import { matchExcludedCategory } from './category-filter.js';
 import { fetchFeed as defaultFetchFeed } from './fetch-feed.js';
 import { translateEntry as defaultTranslateEntry } from './translate-entry.js';
@@ -248,7 +249,7 @@ async function processFeedLocked(ctx, feed, deps) {
       continue;
     }
     // 用量表的 model 欄位:免費引擎記固定字串,Gemini 記實際模型(成功與失敗記帳共用)
-    const usageModel = { google: 'google-translate', opencc: 'opencc-s2twp' }[opts.engine] || opts.model;
+    const usageModel = FREE_USAGE_MODELS[opts.engine] || opts.model;
     try {
       // 抓取全文(fetch_article):翻譯前先抓整篇正文覆蓋摘要
       let contentHtml = e.content_html;

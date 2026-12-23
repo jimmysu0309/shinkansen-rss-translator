@@ -74,7 +74,10 @@ CREATE TABLE IF NOT EXISTS usage (
   model         TEXT,
   input_tokens  INTEGER NOT NULL DEFAULT 0,
   output_tokens INTEGER NOT NULL DEFAULT 0,
-  cached_tokens INTEGER NOT NULL DEFAULT 0
+  cached_tokens INTEGER NOT NULL DEFAULT 0,
+  chars         INTEGER NOT NULL DEFAULT 0,  -- 送翻字元數(只有免費引擎有值;Google 翻譯沒有 token,用量以字元計)
+  uid           TEXT,                        -- 上傳用的紀錄 id(隨機;自動編號在還原備份後會重複,不能拿來去重)
+  synced        INTEGER NOT NULL DEFAULT 0   -- 1 = 已上傳,或不需上傳(OpenCC)。索引在 db/index.js migrate 建
 );
 
 CREATE INDEX IF NOT EXISTS idx_usage_ts   ON usage(ts);

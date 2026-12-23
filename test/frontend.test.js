@@ -473,3 +473,55 @@ describe('前端:排除分類', () => {
     expect(await save('Installer, The Stepback')).toBe('Installer, The Stepback');
   });
 });
+
+describe('前端:跨裝置用量', () => {
+  // 驗狀態顯示與送出的內容;不驗真的上傳(usage-sync.test.js)與版面
+  const OFF = { connected: false, url: '', shareUrl: false, deviceName: '', pending: 0, lastSuccessAt: null, error: null };
+  const ON = { ...OFF, connected: true, url: 'https://usage.example', deviceName: 'afu', lastSuccessAt: 1 };
+  const wait = () => new Promise((r) => setTimeout(r, 20));
+  let status, putReply;
+  beforeEach(async () => {
+    await boot();
+    status = OFF;
+    putReply = { ok: true, body: ON };
+    const base = global.fetch.getMockImplementation();
+    global.fetch.mockImplementation((url, init) => {
+      if (!String(url).startsWith('/api/usage-sync')) return base(url, init);
+      const r = init?.method === 'PUT' ? putReply : { ok: true, body: status };
+      return Promise.resolve({ ok: r.ok, status: r.ok ? 200 : 400, headers: { get: () => 'application/json' }, json: () => Promise.resolve(r.body) });
+    });
+  });
+  const open = async () => { document.querySelector('.tab[data-tab="usage"]').click(); await wait(); };
+  const submit = async () => { document.querySelector('#us-form').dispatchEvent(new Event('submit', { cancelable: true })); await wait(); };
+
+  it('未連結 → 填表送出 → 顯示已連結、清空 token、出現伺服器連結', async () => {
+    await open();
+    expect(document.querySelector('#us-summary').textContent).toBe('未連結');
+    expect(document.querySelector('#us-disconnect').hidden).toBe(true);
+    document.querySelector('#us-url').value = 'usage.example';
+    document.querySelector('#us-token').value = 'tok';
+    await submit();
+    const put = global.fetch.mock.calls.find((c) => c[1]?.method === 'PUT');
+    expect(JSON.parse(put[1].body)).toEqual({ url: 'usage.example', token: 'tok', deviceName: 'Shinkansen-Feed', shareUrl: false });
+    expect(document.querySelector('#us-summary').textContent).toBe('已連結');
+    expect(document.querySelector('#us-token').value).toBe('');
+    expect(document.querySelector('#us-page').hidden).toBe(false);
+    expect(document.querySelector('#us-page').href).toBe('https://usage.example/');
+  });
+
+  it('連結失敗:顯示原因,保留使用者填的內容', async () => {
+    putReply = { ok: false, body: { error: 'token 不正確' } };
+    await open();
+    document.querySelector('#us-token').value = 'bad';
+    await submit();
+    expect(document.querySelector('#us-result').textContent).toBe('token 不正確');
+    expect(document.querySelector('#us-token').value).toBe('bad');
+  });
+
+  it('上傳失敗:收合時也看得到,並列出未上傳筆數', async () => {
+    status = { ...ON, pending: 7, error: '連不上用量伺服器' };
+    await open();
+    expect(document.querySelector('#us-summary').textContent).toBe('上傳失敗');
+    expect(document.querySelector('#us-result').textContent).toContain('7 筆');
+  });
+});

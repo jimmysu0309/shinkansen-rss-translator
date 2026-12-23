@@ -40,6 +40,14 @@ function pricingFor(model, settings) {
   };
 }
 
+/** 快取折扣後實際計費的 input token 數(參數同 costForUsage;查無單價 = 不打折) */
+export function billedInputTokens(model, usage = {}, pricingSettings = null) {
+  const input = usage.input_tokens ?? usage.inputTokens ?? 0;
+  const cached = usage.cached_tokens ?? usage.cachedTokens ?? 0;
+  const discount = pricingFor(model, pricingSettings)?.cachedDiscount ?? 0;
+  return Math.max(0, input - cached) + cached * (1 - discount);
+}
+
 /**
  * @param {string} model
  * @param {{input_tokens?, output_tokens?, cached_tokens?, inputTokens?, outputTokens?, cachedTokens?}} usage
@@ -49,11 +57,8 @@ function pricingFor(model, settings) {
 export function costForUsage(model, usage = {}, pricingSettings = null) {
   const p = pricingFor(model, pricingSettings);
   if (!p) return 0;
-  const input = usage.input_tokens ?? usage.inputTokens ?? 0;
   const output = usage.output_tokens ?? usage.outputTokens ?? 0;
-  const cached = usage.cached_tokens ?? usage.cachedTokens ?? 0;
-  const nonCached = Math.max(0, input - cached);
-  const inputCost = (nonCached + cached * (1 - p.cachedDiscount)) / 1e6 * p.inputPerMTok;
+  const inputCost = billedInputTokens(model, usage, pricingSettings) / 1e6 * p.inputPerMTok;
   const outputCost = output / 1e6 * p.outputPerMTok;
   return inputCost + outputCost;
 }
