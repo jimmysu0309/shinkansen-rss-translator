@@ -7,6 +7,7 @@
 //   ✗ 不驗:前端 UI 互動(那靠瀏覽器 / 人工);真實 listen(server.js entry 負責)
 
 import Fastify from 'fastify';
+import cron from 'node-cron';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { buildFeedXml } from '../pipeline/rss-output.js';
@@ -67,8 +68,16 @@ const NUMERIC_SETTINGS = new Set(['maxUnitsPerBatch', 'maxCharsPerBatch', 'tempe
 const STRING_SETTINGS = new Set(['apiKey', 'engine', 'model', 'targetLanguage', 'systemPrompt', 'pollCron']);
 const ARRAY_SETTINGS = new Set(['forbiddenTerms', 'fixedGlossary']);
 
+// 認得的引擎 id。feeds.engine / 全域 engine 只收這幾個:亂值不會報錯,而是默默落到 Gemini
+// (translateTexts 的預設分支)—— 打錯字的 feed 會無聲無息開始花 token。
+const ENGINE_IDS = new Set(ENGINES.map((e) => e.id));
+const ENGINE_ERROR = `engine 必須是 ${[...ENGINE_IDS].join(' / ')} 其中之一`;
+
 // 回清洗後的值;不合型別回 undefined(呼叫端跳過該鍵,不存)
 function sanitizeSettingValue(key, v) {
+  if (key === 'engine') return ENGINE_IDS.has(v) ? v : undefined;
+  // 更新頻率:空字串 = 關閉;其餘必須是合法 cron。存進壞字串的話排程會靜靜停擺(entry 只記一行 warn)
+  if (key === 'pollCron') return typeof v === 'string' && (v === '' || cron.validate(v)) ? v : undefined;
   if (NUMERIC_SETTINGS.has(key)) {
     const n = Number(v);
     return Number.isFinite(n) ? n : undefined;
@@ -97,7 +106,7 @@ function sanitizeSettingValue(key, v) {
 function csvCell(v) {
   let s = String(v ?? '');
   if (/^[=+\-@\t]/.test(s)) s = "'" + s;
-  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
 // feed 來源網址只收 http(s),擋 javascript:/file: 等垃圾輸入
@@ -113,6 +122,13 @@ function normalizeMaxEntries(v) {
   if (v === null || v === undefined || v === '') return null;
   const n = Number(v);
   return Number.isInteger(n) && n >= 0 && n <= MAX_ENTRIES_LIMIT ? n : undefined;
+}
+
+// 分頁參數:limit 夾在 1–max(SQLite 的 LIMIT 負數 = 不限,?limit=-1 會一次倒出全表)、offset 不為負
+function pageParams(q, { def = 50, max }) {
+  const limit = Math.min(Math.max(Math.trunc(Number(q.limit)) || def, 1), max);
+  const offset = Math.max(Math.trunc(Number(q.offset)) || 0, 0);
+  return { limit, offset };
 }
 
 // 常數時間比較(先 sha256 等長化),避免逐字元比對的 timing 洩漏
@@ -322,6 +338,7 @@ export function buildServer(ctx, opts = {}) {
         if (m === undefined) delete patch.max_entries; else patch.max_entries = m;
       }
       if ('exclude_categories' in patch) patch.exclude_categories = normalizeExcludeCategories(patch.exclude_categories);
+      if ('engine' in patch && !ENGINE_IDS.has(patch.engine)) delete patch.engine; // 認不得的引擎不套用(沿用既有 / 全域預設)
       const existing = ctx.feeds.getByUrl(f.source_url);
       if (existing) { ctx.feeds.update(existing.id, patch); updated++; }
       else { ctx.feeds.create({ ...patch, engine: engineOrDefault(patch.engine) }); added++; }
@@ -380,6 +397,7 @@ export function buildServer(ctx, opts = {}) {
     if (!body.source_url) return reply.code(400).send({ error: 'source_url 必填' });
     if (!isHttpUrl(body.source_url)) return reply.code(400).send({ error: 'source_url 必須是 http(s) 網址' });
     if (ctx.feeds.getByUrl(body.source_url)) return reply.code(409).send({ error: '此 feed 已存在' });
+    if (body.engine && !ENGINE_IDS.has(body.engine)) return reply.code(400).send({ error: ENGINE_ERROR });
     const maxEntries = normalizeMaxEntries(body.max_entries);
     if (maxEntries === undefined) return reply.code(400).send({ error: MAX_ENTRIES_ERROR });
     return reply.code(201).send(ctx.feeds.create({
@@ -405,6 +423,7 @@ export function buildServer(ctx, opts = {}) {
       body.max_entries = maxEntries;
     }
     if ('exclude_categories' in body) body.exclude_categories = normalizeExcludeCategories(body.exclude_categories);
+    if ('engine' in body && !ENGINE_IDS.has(body.engine)) return reply.code(400).send({ error: ENGINE_ERROR });
     const f = ctx.feeds.update(Number(req.params.id), body);
     if (!f) return reply.code(404).send({ error: 'feed 不存在' });
     return f;
@@ -591,8 +610,7 @@ export function buildServer(ctx, opts = {}) {
   app.get('/api/usage/records', async (req) => {
     const { from, to } = usageRange(req.query);
     const ps = pricingSettings();
-    const limit = Math.min(Number(req.query.limit) || 50, 200);
-    const offset = Math.max(Number(req.query.offset) || 0, 0);
+    const { limit, offset } = pageParams(req.query, { max: 200 });
     const records = ctx.usage.getRecords({ from, to, limit, offset }).map((r) => ({
       ts: r.ts, feed_title: r.feed_title, entry_title: r.entry_title, model: r.model,
       input_tokens: r.input_tokens, output_tokens: r.output_tokens,
@@ -652,8 +670,7 @@ export function buildServer(ctx, opts = {}) {
     const level = req.query.level || null;
     const category = req.query.category || null;
     const q = (req.query.q || '').trim() || null;
-    const limit = Math.min(Number(req.query.limit) || 50, 500);
-    const offset = Math.max(Number(req.query.offset) || 0, 0);
+    const { limit, offset } = pageParams(req.query, { max: 500 });
     return {
       logs: ctx.logs.query({ from, to, level, category, q, limit, offset }),
       total: ctx.logs.count({ from, to, level, category, q }),

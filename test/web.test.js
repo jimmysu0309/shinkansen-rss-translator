@@ -931,3 +931,61 @@ describe('log CSV 匯出截斷標示', () => {
     expect((await app3.inject({ method: 'GET', url: '/api/logs/export.csv' })).body).not.toContain('僅含最新');
   });
 });
+
+// ─── 2026-12 重構補的護欄 ───
+describe('輸入驗證:引擎 / 更新頻率 / 分頁參數', () => {
+  const post = (payload) => app.inject({ method: 'POST', url: '/api/feeds', payload });
+
+  it('POST /api/feeds:認不得的引擎 → 400(不默默落到 Gemini)', async () => {
+    const res = await post({ source_url: 'https://ex.com/x', engine: 'gemni' });
+    expect(res.statusCode).toBe(400);
+    expect(ctx.feeds.list()).toHaveLength(0);
+  });
+
+  it('PATCH /api/feeds/:id:認不得或空的引擎 → 400,原值不變', async () => {
+    const f = (await post({ source_url: 'https://ex.com/x', engine: 'google' })).json();
+    for (const engine of ['openai', '', null]) {
+      const res = await app.inject({ method: 'PATCH', url: `/api/feeds/${f.id}`, payload: { engine } });
+      expect(res.statusCode).toBe(400);
+    }
+    expect(ctx.feeds.get(f.id).engine).toBe('google');
+  });
+
+  it('備份匯入:feed 帶認不得的引擎 → 該欄不套用(既有 feed 維持原引擎,新 feed 用全域預設)', async () => {
+    const f = (await post({ source_url: 'https://ex.com/x', engine: 'google' })).json();
+    const res = await app.inject({
+      method: 'POST', url: '/api/backup/import',
+      payload: { settings: {}, feeds: [{ source_url: 'https://ex.com/x', engine: null, title: '改名' }, { source_url: 'https://ex.com/y', engine: 'bogus' }] },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(ctx.feeds.get(f.id)).toMatchObject({ engine: 'google', title: '改名' });
+    expect(ctx.feeds.getByUrl('https://ex.com/y').engine).toBe('gemini');
+  });
+
+  it('PUT /api/settings:認不得的 engine、不合法的 pollCron 不存', async () => {
+    await app.inject({ method: 'PUT', url: '/api/settings', payload: { engine: 'google', pollCron: '0 * * * *' } });
+    const res = await app.inject({ method: 'PUT', url: '/api/settings', payload: { engine: 'bogus', pollCron: 'every five minutes' } });
+    expect(res.json()).toMatchObject({ engine: 'google', pollCron: '0 * * * *' });
+  });
+
+  it('PUT /api/settings:pollCron 空字串(關閉自動更新)照收', async () => {
+    const res = await app.inject({ method: 'PUT', url: '/api/settings', payload: { pollCron: '' } });
+    expect(res.json().pollCron).toBe('');
+  });
+
+  it('limit 為負數 → 夾回 1(SQLite 的 LIMIT -1 = 不限,不能一次倒出全表)', async () => {
+    for (let i = 0; i < 3; i++) {
+      ctx.logs.append({ ts: i + 1, message: `m${i}` });
+      ctx.usage.log({ ts: i + 1, model: 'gemini-3.1-flash-lite', usage: { inputTokens: 1 } });
+    }
+    expect((await app.inject({ method: 'GET', url: '/api/logs?limit=-1' })).json().logs).toHaveLength(1);
+    expect((await app.inject({ method: 'GET', url: '/api/usage/records?limit=-1' })).json().records).toHaveLength(1);
+    expect((await app.inject({ method: 'GET', url: '/api/logs?limit=2&offset=-5' })).json().logs).toHaveLength(2);
+  });
+
+  it('CSV:欄位含 \\r 也要用引號包起來', async () => {
+    ctx.logs.append({ ts: 1, message: 'line1\rline2' });
+    const res = await app.inject({ method: 'GET', url: '/api/logs/export.csv' });
+    expect(res.body).toContain('"line1\rline2"');
+  });
+});

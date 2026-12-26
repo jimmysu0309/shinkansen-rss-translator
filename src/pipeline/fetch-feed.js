@@ -11,6 +11,7 @@
 
 import Parser from 'rss-parser';
 import { USER_AGENT } from '../version.js';
+import { readBodyText } from './read-body.js';
 
 // 回應大小上限:壞掉/惡意來源回超大內容不能吃爆記憶體(與 full-text 的 MAX_HTML_BYTES 同款護欄;
 // feed 常帶 content:encoded 全文,上限放寬到 10MB)
@@ -192,8 +193,9 @@ export async function fetchFeed(url, opts = {}) {
 
     const declared = Number(resp.headers.get('content-length'));
     if (declared > MAX_XML_BYTES) throw new Error(`抓取 ${url} 失敗:回應過大(${declared} bytes)`);
-    const xml = await resp.text();
-    if (xml.length > MAX_XML_BYTES) throw new Error(`抓取 ${url} 失敗:回應過大(${xml.length} 字元)`); // 沒宣告 content-length 的以實際長度擋
+    // 沒宣告 content-length 的邊讀邊擋(超過上限即中止下載);非 UTF-8 編碼依宣告解碼 —— 見 read-body.js
+    const xml = await readBodyText(resp, MAX_XML_BYTES);
+    if (xml === null) throw new Error(`抓取 ${url} 失敗:回應過大(超過 ${MAX_XML_BYTES} bytes)`);
     let parsed;
     try {
       parsed = await parseFeedXml(xml);

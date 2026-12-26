@@ -138,6 +138,18 @@ describe('前端:失敗 badge 展開失敗原因', () => {
     expect(panel.hidden).toBe(true);
   });
 
+  it('文章網址不是 http(s)(來源 feed 塞 javascript:)→ 只顯示標題,不做成連結', async () => {
+    FEED2_ERRORS.push({ id: 11, title: '惡意連結', url: 'javascript:alert(1)', translation_error: 'x', translation_retries: 1, published_at: 1 });
+    try {
+      const card = document.querySelector('#feed-list .feed-item[data-id="2"]');
+      card.querySelector('[data-act="errors"]').click();
+      await new Promise((r) => setTimeout(r, 10));
+      const panel = card.querySelector('.feed-errors');
+      expect(panel.textContent).toContain('惡意連結');
+      expect([...panel.querySelectorAll('a')].map((el) => el.getAttribute('href'))).toEqual(['https://err.example/a1']);
+    } finally { FEED2_ERRORS.pop(); }
+  });
+
   it('每條顯示日期;「清除」放棄翻譯:移除該條、更新 badge 數字,歸零重載列表', async () => {
     const card = document.querySelector('#feed-list .feed-item[data-id="2"]');
     const badge = card.querySelector('[data-act="errors"]');

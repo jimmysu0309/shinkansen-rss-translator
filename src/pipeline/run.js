@@ -9,6 +9,8 @@
 //   ✓ 全文抓取失敗:先用摘要翻出去 → 後續刷新補抓 → 上限 MAX_FULL_TEXT_ATTEMPTS 次後放棄
 //   ✓ 花費保險絲:同一篇 24h 內重翻次數上限、每日 token 預算(超過留 pending)
 //   ✓ 翻譯失敗:退避後自動重試 → 上限 MAX_TRANSLATE_ATTEMPTS 次後留在 error 等人工
+//   ✓ 缺 Gemini 金鑰:整批留 pending(不消耗失敗額度);處理途中 feed 被刪:停手不報錯
+//   ✓ 整輪(processAllFeeds)不重疊;抓取失敗不清掉 conditional GET 快取
 //   ✗ 不驗:真實網路 / 真實 Gemini(用注入的 fake;真實走整合測試 / 部署)
 
 import { FREE_USAGE_MODELS } from '../db/index.js';
@@ -134,7 +136,9 @@ export async function processFeed(ctx, feed, deps = {}) {
 
 // 補抓失敗:計數 +1;用完次數就記一筆「放棄」讓 log 看得出來,之後不再補抓。
 function giveUpOrRetryLater(ctx, log, entry, err) {
-  const { full_text_retries: n } = ctx.entries.bumpFullTextFailure(entry.id);
+  const row = ctx.entries.bumpFullTextFailure(entry.id);
+  if (!row) return; // 文章已不在(處理途中 feed 被刪)
+  const n = row.full_text_retries;
   const detail = err ? String(err?.message || err) : null;
   if (n >= MAX_FULL_TEXT_ATTEMPTS) {
     log('warn', 'fetch', `補抓全文連續失敗 ${n} 次,放棄改用摘要:${entry.title || '(無標題)'}`, detail);
@@ -157,7 +161,11 @@ async function processFeedLocked(ctx, feed, deps) {
   try {
     res = await fetchImpl(feed.source_url, { etag: feed.etag, lastModified: feed.last_modified });
   } catch (err) {
-    ctx.feeds.setFetchMeta(feed.id, { checkedAt: now(), error: String(err).slice(0, 500) });
+    // etag / last-modified 要原樣帶回去:setFetchMeta 是整組覆寫,不帶 = 清空,
+    // 來源偶發一次逾時就會丟掉 conditional GET 快取,下一輪白白重抓整份 feed
+    ctx.feeds.setFetchMeta(feed.id, {
+      etag: feed.etag, lastModified: feed.last_modified, checkedAt: now(), error: String(err).slice(0, 500),
+    });
     log('error', 'fetch', `抓取失敗:${feed.title || feed.source_url}`, String(err?.message || err));
     err.logged = true; // 已記 log;背景執行的外層 catch 看到此旗標就不重複記
     throw err;
@@ -178,16 +186,19 @@ async function processFeedLocked(ctx, feed, deps) {
   if (res.notModified) {
     log('info', 'fetch', `${feed.title || feed.source_url}:未更新(304),檢查待翻 backlog`);
   } else {
-    for (const it of res.items) {
-      if (!it.guid) continue; // 沒 guid 無法去重,跳過(避免每次重抓都重複)
-      // 依分類排除(feeds.exclude_categories):入庫前丟掉 → 不翻譯、不輸出。已入庫的舊文章不追溯。
-      if (matchExcludedCategory(it.categories, feed.exclude_categories)) { excluded++; continue; }
-      const { inserted } = ctx.entries.upsertNew({
-        feed_id: feed.id, guid: it.guid, url: it.url, title: it.title, author: it.author,
-        image_url: it.image_url, content_html: it.contentHtml, published_at: it.published_at,
-      }, now());
-      if (inserted) added++;
-    }
+    // 整批包一個交易:逐篇各自 commit 的話,新 feed 首抓幾十篇就是幾十次落盤
+    ctx.db.transaction(() => {
+      for (const it of res.items) {
+        if (!it.guid) continue; // 沒 guid 無法去重,跳過(避免每次重抓都重複)
+        // 依分類排除(feeds.exclude_categories):入庫前丟掉 → 不翻譯、不輸出。已入庫的舊文章不追溯。
+        if (matchExcludedCategory(it.categories, feed.exclude_categories)) { excluded++; continue; }
+        const { inserted } = ctx.entries.upsertNew({
+          feed_id: feed.id, guid: it.guid, url: it.url, title: it.title, author: it.author,
+          image_url: it.image_url, content_html: it.contentHtml, published_at: it.published_at,
+        }, now());
+        if (inserted) added++;
+      }
+    })();
     log('info', 'fetch', `${feed.title || feed.source_url}:抓取 ${res.items.length} 篇,新增 ${added} 篇${excluded ? `,依分類排除 ${excluded} 篇` : ''}`);
   }
 
@@ -226,8 +237,22 @@ async function processFeedLocked(ctx, feed, deps) {
   // 3. 翻 pending(新條目 + 失敗重設的 + 2.5 補抓成功的 + 2.7 自動重試的),不論 304 與否都執行
   const opts = buildTranslateOpts(ctx, feed, apiKey);
   const pending = ctx.entries.pendingByFeed(feed.id);
-  let translated = 0, failed = 0, budgetSkipped = 0;
-  for (const [idx, e] of pending.entries()) {
+  let translated = 0, failed = 0, budgetSkipped = 0, keySkipped = 0;
+  // 處理途中 feed 被刪(entries 連帶清掉):停手並回報,不再往下翻、不對已不存在的列記錯
+  const feedGone = () => !ctx.feeds.get(feed.id);
+  const goneResult = () => {
+    log('info', 'system', `feed 在處理途中被刪除,已停止:${feed.title || feed.source_url}`);
+    return { fetched: res.items.length, added, translated, failed, pruned: 0, budgetSkipped, keySkipped, notModified: !!res.notModified, feedDeleted: true };
+  };
+  // 缺金鑰:Gemini 沒金鑰必定失敗。照翻的話每篇都會吃掉一次失敗額度,還沒填金鑰就把
+  // MAX_TRANSLATE_ATTEMPTS 用完 → 之後填了金鑰也不會自動重試。改成整批留在 pending,填好自動續翻。
+  // (注入 translateEntry 的測試自己管憑證,不在此限。)
+  if (pending.length && !FREE_ENGINES.has(opts.engine) && !apiKey && !deps.translateEntry) {
+    keySkipped = pending.length;
+    log('warn', 'translate',
+      `缺 Gemini API 金鑰,${keySkipped} 篇保持待翻(到「設定」填入金鑰後自動續翻):${feed.title || feed.source_url}`);
+  }
+  for (const [idx, e] of (keySkipped ? [] : pending).entries()) {
     // 保險絲 (2) 每日 token 預算:逐篇檢查(本輪前面幾篇翻完可能剛好用完)。超過就整批停,文章留 pending。
     if (!FREE_ENGINES.has(opts.engine)) {
       const b = getTokenBudgetStatus(ctx, now());
@@ -272,6 +297,9 @@ async function processFeedLocked(ctx, feed, deps) {
         }
       }
       const r = await translateImpl({ title: e.title, contentHtml }, opts);
+      // 先記帳再做別的:token 已經花了,就算下面發現 feed 被刪也要算進用量與每日預算
+      ctx.usage.log({ ts: now(), feedId: feed.id, entryId: e.id, model: usageModel, usage: r.usage || {} });
+      if (feedGone()) return goneResult();
       // 段數曾對不上(引擎已自動補救,該段退回原文)→ 留 warn 供追查漏譯
       if (r.hadMismatch) log('warn', 'translate', `譯文段數曾不符,部分段落退回原文:${e.title || '(無標題)'}`);
       ctx.entries.markDone(e.id, {
@@ -281,7 +309,6 @@ async function processFeedLocked(ctx, feed, deps) {
         tokensOut: r.usage?.outputTokens || 0,
         translatedAt: now(),
       });
-      ctx.usage.log({ ts: now(), feedId: feed.id, entryId: e.id, model: usageModel, usage: r.usage || {} });
       ctx.ledger.record({ feedId: feed.id, guid: e.guid, url: e.url, ts: now() });
       log('info', 'translate', `已翻譯:${e.title || '(無標題)'}`,
         `模型 ${usageModel}｜in ${r.usage?.inputTokens || 0} out ${r.usage?.outputTokens || 0}`);
@@ -294,6 +321,7 @@ async function processFeedLocked(ctx, feed, deps) {
       if (burned && ((burned.inputTokens || 0) + (burned.outputTokens || 0)) > 0) {
         ctx.usage.log({ ts: now(), feedId: feed.id, entryId: e.id, model: usageModel, usage: burned });
       }
+      if (feedGone()) return goneResult();
       const failedEntry = ctx.entries.markError(e.id, err, now());
       const gaveUp = failedEntry.translation_retries >= MAX_TRANSLATE_ATTEMPTS;
       log('error', 'translate',
@@ -319,7 +347,7 @@ async function processFeedLocked(ctx, feed, deps) {
     if (pruned) log('info', 'system', `清理舊文章:${feed.title || feed.source_url} 刪除 ${pruned} 篇(保留最新 ${cap} 篇)`);
   }
 
-  return { fetched: res.items.length, added, translated, failed, pruned, budgetSkipped, notModified: !!res.notModified };
+  return { fetched: res.items.length, added, translated, failed, pruned, budgetSkipped, keySkipped, notModified: !!res.notModified };
 }
 
 /**
@@ -337,17 +365,31 @@ export function pruneLogs(ctx, retentionDays, nowMs = Date.now()) {
   return ctx.logs.pruneBefore(cutoff);
 }
 
-/** 處理所有啟用中的 feed。回傳每個 feed 的結果。 */
+// 正在跑整輪的 ctx:上一輪還沒跑完就不疊新的一輪。
+// feed 多或積壓多時一輪會超過排程間隔;不擋的話每次排程觸發都再開一輪,各輪同時翻不同 feed,
+// 並行數沒有上限 → 把 Gemini / Google 的速率限制打爆(429),失敗又進重試,越積越多。
+const allFeedsRunning = new WeakSet();
+
+/**
+ * 處理所有啟用中的 feed。回傳每個 feed 的結果;上一輪還在跑時不做事,回 null。
+ * (手動刷新 / 重翻單一 feed 走 processFeed,不受這道鎖影響。)
+ */
 export async function processAllFeeds(ctx, deps = {}) {
-  const feeds = ctx.feeds.list({ enabledOnly: true });
-  const results = [];
-  for (const feed of feeds) {
-    if (isFeedInFlight(feed.id)) { results.push({ feedId: feed.id, skipped: true }); continue; }
-    try {
-      results.push({ feedId: feed.id, ...(await processFeed(ctx, feed, deps)) });
-    } catch (err) {
-      results.push({ feedId: feed.id, error: String(err) });
+  if (allFeedsRunning.has(ctx)) return null;
+  allFeedsRunning.add(ctx);
+  try {
+    const feeds = ctx.feeds.list({ enabledOnly: true });
+    const results = [];
+    for (const feed of feeds) {
+      if (isFeedInFlight(feed.id)) { results.push({ feedId: feed.id, skipped: true }); continue; }
+      try {
+        results.push({ feedId: feed.id, ...(await processFeed(ctx, feed, deps)) });
+      } catch (err) {
+        results.push({ feedId: feed.id, error: String(err) });
+      }
     }
+    return results;
+  } finally {
+    allFeedsRunning.delete(ctx);
   }
-  return results;
 }

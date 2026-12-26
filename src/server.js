@@ -17,6 +17,7 @@ import { backupDb } from './db/backup.js';
 import { buildServer, registerStatic, DEFAULT_LOG_RETENTION_DAYS, DEFAULT_POLL_CRON } from './web/server.js';
 import { processAllFeeds, pruneLogs } from './pipeline/run.js';
 import { createUsageSync } from './usage-sync.js';
+import { createShutdown } from './shutdown.js';
 
 // 載入 .env(沒有也不報錯)—— 只為 PORT / DB_PATH / 初始 POLL_CRON
 const envPath = fileURLToPath(new URL('../.env', import.meta.url));
@@ -46,6 +47,7 @@ function applyPollCron(cronStr) {
     app.log.info('排程觸發:處理所有 feed');
     try {
       const results = await processAllFeeds(ctx, { apiKey: resolveKey() });
+      if (results === null) { app.log.info('上一輪還在處理,略過本次排程'); return; }
       app.log.info({ results }, '排程完成');
       pruneLogs(ctx, retention());
     } catch (err) {
@@ -98,6 +100,19 @@ cron.schedule('0 4 * * *', async () => {
     app.log.error({ err }, '自動備份失敗');
   }
 });
+
+// 收到 docker stop(SIGTERM)/ Ctrl-C(SIGINT):停排程 → 關 HTTP → 關 DB(收 WAL)→ 結束。
+// 進行中的翻譯不等(可能要數十分鐘):該篇留在 pending,重啟後下一輪自動補翻。
+const shutdown = createShutdown({
+  log: { info: (m) => app.log.info(m), error: (m) => app.log.error(m) },
+  steps: [
+    ['停止排程', () => { for (const task of cron.getTasks().values()) task.stop(); }],
+    ['關閉 HTTP', () => app.close()],
+    ['關閉資料庫', () => ctx.db.close()],
+  ],
+});
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
 
 await app.listen({ port: PORT, host: '0.0.0.0' });
 console.log(`Shinkansen RSS Translator 已啟動:http://localhost:${PORT}  (DB: ${DB_PATH})`);

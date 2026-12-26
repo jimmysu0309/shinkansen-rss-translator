@@ -14,6 +14,7 @@ import { readFileSync } from 'node:fs';
 import { Module } from 'node:module';
 import { parseHTML } from 'linkedom';
 import { USER_AGENT } from '../version.js';
+import { readBodyText } from './read-body.js';
 
 // 以 CommonJS 情境載入 vendor readability.js
 const _readabilityUrl = new URL('../../vendor/shinkansen/shinkansen/lib/readability.js', import.meta.url);
@@ -216,8 +217,9 @@ async function fetchOnce(url, opts) {
   }
   const declared = Number(resp.headers?.get?.('content-length'));
   if (declared > MAX_HTML_BYTES) return null;
-  const html = await resp.text();
-  if (html.length > MAX_HTML_BYTES) return null; // 沒宣告 content-length 的以實際長度擋
+  // 沒宣告 content-length 的邊讀邊擋(超過上限即中止下載);非 UTF-8 編碼依宣告解碼 —— 見 read-body.js
+  const html = await readBodyText(resp, MAX_HTML_BYTES);
+  if (html === null) return null;
   return extractReadable(html, url);
 }
 

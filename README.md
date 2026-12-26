@@ -69,7 +69,7 @@ src/
   server.js            進入點（開 DB、載 .env、排程、listen）
 deploy/extra-ca.pem    額外信任的根憑證（compose 以 NODE_EXTRA_CA_CERTS 掛入）
 vendor/shinkansen/     Shinkansen 引擎（git submodule）
-test/                  vitest(425 tests)
+test/                  vitest(459 tests)
 ```
 
 ---
@@ -101,7 +101,7 @@ npm start
 跑測試：
 
 ```bash
-npm test          # 425 tests；有設 GEMINI_API_KEY 才會跑真打 API 的整合測試
+npm test          # 459 tests；有設 GEMINI_API_KEY 才會跑真打 API 的整合測試
 ```
 
 ---

@@ -64,7 +64,9 @@ CREATE TABLE IF NOT EXISTS entries (
 
 CREATE INDEX IF NOT EXISTS idx_entries_feed        ON entries(feed_id);
 CREATE INDEX IF NOT EXISTS idx_entries_status      ON entries(feed_id, translation_status);
-CREATE INDEX IF NOT EXISTS idx_entries_published   ON entries(feed_id, published_at DESC);
+-- 排序鍵與 listByFeed / pruneOld 的 ORDER BY 完全一致(運算式索引):RSS 輸出每次只讀最新 N 列,
+-- 不必把整個 feed 的文章(含內文)全撈出來排序。舊的 idx_entries_published 在 db/index.js migrate 移除。
+CREATE INDEX IF NOT EXISTS idx_entries_recency     ON entries(feed_id, COALESCE(published_at, created_at) DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS usage (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,

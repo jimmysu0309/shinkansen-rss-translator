@@ -49,6 +49,9 @@ function migrate(db) {
   if (!entryCols.has('translation_failed_at')) {
     db.exec('ALTER TABLE entries ADD COLUMN translation_failed_at INTEGER');
   }
+  // 舊排序索引只含裸 published_at,而查詢一律用 COALESCE(published_at, created_at) 排序,根本用不到
+  // → 由 schema.js 的 idx_entries_recency(運算式索引)取代
+  db.exec('DROP INDEX IF EXISTS idx_entries_published');
   // 分類功能已移除(分類交給 Miniflux 匯入時處理)—— 既有 DB 把欄位連值一起刪
   const feedCols = new Set(db.pragma('table_info(feeds)').map((c) => c.name));
   if (feedCols.has('category')) {
@@ -240,6 +243,48 @@ function makeEntriesDao(db) {
     WHERE id = @id
   `);
   const delByFeed = db.prepare('DELETE FROM entries WHERE feed_id = ?');
+  const errorRetryCandidates = db.prepare(`
+    SELECT * FROM entries
+    WHERE feed_id = ? AND translation_status = 'error' AND translation_retries < ?
+    ORDER BY COALESCE(translation_failed_at, 0), id
+  `);
+  const listErrors = db.prepare(`
+    SELECT id, title, url, translation_error, translation_retries, translation_failed_at,
+           published_at, created_at FROM entries
+    WHERE feed_id = ? AND translation_status = 'error'
+    ORDER BY COALESCE(published_at, created_at) DESC, id DESC
+  `);
+  const dismissError = db.prepare(`
+    UPDATE entries SET translation_status = 'done', translation_error = NULL
+    WHERE id = ? AND translation_status = 'error'
+  `);
+  const updateContent = db.prepare('UPDATE entries SET content_html = ? WHERE id = ?');
+  const bumpFullText = db.prepare('UPDATE entries SET full_text_retries = full_text_retries + 1 WHERE id = ?');
+  const clearFullText = db.prepare('UPDATE entries SET full_text_retries = 0 WHERE id = ?');
+  const fullTextRetryable = db.prepare(`
+    SELECT * FROM entries
+    WHERE feed_id = ? AND url IS NOT NULL AND url != ''
+      AND full_text_retries > 0 AND full_text_retries < ?
+      AND translation_status != 'pending'
+    ORDER BY id
+  `);
+  const resetToPending = db.prepare(
+    "UPDATE entries SET translation_status='pending', translation_error=NULL WHERE id = ?",
+  );
+  // 手動「重翻」是使用者明確要求 → 連帶清掉這些文章的翻譯帳本,否則被重翻保險絲擋下的文章按了也沒用
+  const clearLedgerForErrors = db.prepare(`
+    DELETE FROM translation_ledger WHERE feed_id = @f AND (
+      guid IN (SELECT guid FROM entries WHERE feed_id = @f AND translation_status = 'error')
+      OR url IN (SELECT url FROM entries WHERE feed_id = @f AND translation_status = 'error' AND url IS NOT NULL)
+    )
+  `);
+  const resetErrors = db.prepare(
+    "UPDATE entries SET translation_status='pending', translation_error=NULL, translation_retries=0, translation_failed_at=NULL WHERE feed_id=? AND translation_status='error'",
+  );
+  const clearLedgerForFeed = db.prepare('DELETE FROM translation_ledger WHERE feed_id = ?');
+  const resetAll = db.prepare(
+    "UPDATE entries SET translation_status='pending', translation_error=NULL, full_text_retries=0, translation_retries=0, translation_failed_at=NULL WHERE feed_id=?",
+  );
   // 保留最新 keep 篇(排序必須同 listByFeed,見上方 COALESCE 註記),其餘刪除 —— 防 entries 無限成長。
   // @protect = 來源本次還在列的 guid(JSON 陣列),一律不刪:「精選 / best-of」類 feed 會把
   // published_at 很舊的文章重新列出,光靠日期排序會把它排到 keep 之外 → 砍掉 → 下次抓取
@@ -254,7 +299,7 @@ function makeEntriesDao(db) {
   `);
 
   return {
-    /** 插入新條目;已存在則跳過。回傳 { inserted: bool, entry } */
+    /** 插入新條目;已存在則跳過。回傳 { inserted: bool, entry }(entry 用到才查:每輪每篇都會呼叫,不必次次撈整列內文) */
     upsertNew(entry, now) {
       const at = now ?? Date.now();
       const info = insertIgnore.run({
@@ -274,7 +319,10 @@ function makeEntriesDao(db) {
       if (info.changes === 0 && entry.image_url) {
         backfillImage.run({ feed_id: entry.feed_id, guid: entry.guid, image_url: entry.image_url });
       }
-      return { inserted: info.changes > 0, entry: byGuid.get(entry.feed_id, entry.guid) };
+      return {
+        inserted: info.changes > 0,
+        get entry() { return byGuid.get(entry.feed_id, entry.guid); },
+      };
     },
     get(id) { return byId.get(id); },
     getByGuid(feedId, guid) { return byGuid.get(feedId, guid); },
@@ -312,42 +360,29 @@ function makeEntriesDao(db) {
      * translation_failed_at 為 null → 最優先)。退避時間是否已到由呼叫端判斷(排程表在 pipeline)。
      */
     errorRetryCandidates(feedId, maxAttempts) {
-      return db.prepare(`
-        SELECT * FROM entries
-        WHERE feed_id = ? AND translation_status = 'error' AND translation_retries < ?
-        ORDER BY COALESCE(translation_failed_at, 0), id
-      `).all(feedId, maxAttempts);
+      return errorRetryCandidates.all(feedId, maxAttempts);
     },
     /** 翻譯失敗的文章清單(給前端「N 失敗」badge 展開失敗原因用) */
     listErrorsByFeed(feedId) {
-      return db.prepare(`
-        SELECT id, title, url, translation_error, translation_retries, translation_failed_at,
-               published_at, created_at FROM entries
-        WHERE feed_id = ? AND translation_status = 'error'
-        ORDER BY published_at DESC, id DESC
-      `).all(feedId);
+      return listErrors.all(feedId);
     },
     /** 放棄翻譯:失敗文章標成 done(譯文留空 → RSS 輸出退回原文),清掉錯誤、不再重試 */
     dismissError(id) {
-      const info = db.prepare(`
-        UPDATE entries SET translation_status = 'done', translation_error = NULL
-        WHERE id = ? AND translation_status = 'error'
-      `).run(id);
-      return info.changes > 0;
+      return dismissError.run(id).changes > 0;
     },
     /** 更新原文 HTML(供 fetch_article 抓到全文後覆蓋摘要) */
     updateContent(id, html) {
-      db.prepare('UPDATE entries SET content_html = ? WHERE id = ?').run(html, id);
+      updateContent.run(html, id);
       return byId.get(id);
     },
     /** 全文抓取失敗 +1(內文目前是摘要 fallback,等下次刷新補抓) */
     bumpFullTextFailure(id) {
-      db.prepare('UPDATE entries SET full_text_retries = full_text_retries + 1 WHERE id = ?').run(id);
+      bumpFullText.run(id);
       return byId.get(id);
     },
     /** 全文抓到了 → 歸零失敗計數 */
     clearFullTextFailure(id) {
-      db.prepare('UPDATE entries SET full_text_retries = 0 WHERE id = ?').run(id);
+      clearFullText.run(id);
       return byId.get(id);
     },
     /**
@@ -355,42 +390,24 @@ function makeEntriesDao(db) {
      * (pending 的下一輪翻譯本來就會抓,不必在這裡重複)。
      */
     fullTextRetryable(feedId, maxAttempts) {
-      return db.prepare(`
-        SELECT * FROM entries
-        WHERE feed_id = ? AND url IS NOT NULL AND url != ''
-          AND full_text_retries > 0 AND full_text_retries < ?
-          AND translation_status != 'pending'
-        ORDER BY id
-      `).all(feedId, maxAttempts);
+      return fullTextRetryable.all(feedId, maxAttempts);
     },
     /** 單篇重設回 pending(供補抓到全文後重譯) */
     resetToPending(id) {
-      return db.prepare(
-        "UPDATE entries SET translation_status='pending', translation_error=NULL WHERE id = ?",
-      ).run(id).changes > 0;
+      return resetToPending.run(id).changes > 0;
     },
     /** 把某 feed 的 error 條目重設回 pending(供「重翻」);回傳重設筆數。手動重翻 = 失敗次數歸零,自動重試重新給滿額度 */
     resetErrorsToPending(feedId) {
-      // 手動「重翻」是使用者明確要求 → 連帶清掉這些文章的翻譯帳本,否則被重翻保險絲擋下的文章按了也沒用
-      db.prepare(`
-        DELETE FROM translation_ledger WHERE feed_id = @f AND (
-          guid IN (SELECT guid FROM entries WHERE feed_id = @f AND translation_status = 'error')
-          OR url IN (SELECT url FROM entries WHERE feed_id = @f AND translation_status = 'error' AND url IS NOT NULL)
-        )
-      `).run({ f: feedId });
-      return db.prepare(
-        "UPDATE entries SET translation_status='pending', translation_error=NULL, translation_retries=0, translation_failed_at=NULL WHERE feed_id=? AND translation_status='error'",
-      ).run(feedId).changes;
+      clearLedgerForErrors.run({ f: feedId });
+      return resetErrors.run(feedId).changes;
     },
     /**
      * 把某 feed 的所有條目(含 done)重設回 pending(供「整 feed 重譯」);回傳重設筆數。
      * 一併歸零 full_text_retries —— 「整 feed 重譯」語意是全部重來,先前放棄補抓的也重新給機會。
      */
     resetAllToPending(feedId) {
-      db.prepare('DELETE FROM translation_ledger WHERE feed_id = ?').run(feedId); // 同上:手動「全部重譯」不受保險絲限制
-      return db.prepare(
-        "UPDATE entries SET translation_status='pending', translation_error=NULL, full_text_retries=0, translation_retries=0, translation_failed_at=NULL WHERE feed_id=?",
-      ).run(feedId).changes;
+      clearLedgerForFeed.run(feedId); // 同上:手動「全部重譯」不受保險絲限制
+      return resetAll.run(feedId).changes;
     },
     deleteByFeed(feedId) { return delByFeed.run(feedId).changes; },
     /**
@@ -421,6 +438,7 @@ function makeUsageDao(db) {
   const unsyncedCount = db.prepare('SELECT COUNT(*) n FROM usage WHERE synced = 0');
   const setSynced = db.prepare('UPDATE usage SET synced = 1 WHERE id IN (SELECT value FROM json_each(?))');
   const resetSynced = db.prepare('UPDATE usage SET synced = (model IS ?)');
+  const clearAll = db.prepare('DELETE FROM usage');
   const statsRange = db.prepare(`
     SELECT COUNT(*) calls,
            COALESCE(SUM(input_tokens),0)  input_tokens,
@@ -490,7 +508,7 @@ function makeUsageDao(db) {
     },
     /** 清空所有用量紀錄。回傳刪除筆數。 */
     clear() {
-      return db.prepare('DELETE FROM usage').run().changes;
+      return clearAll.run().changes;
     },
   };
 }
@@ -523,7 +541,21 @@ function makeLogsDao(db) {
     VALUES (@ts, @level, @category, @message, @feed_id, @detail)
   `);
   const pruneStmt = db.prepare('DELETE FROM logs WHERE ts < ?');
-  const countStmt = db.prepare('SELECT COUNT(*) n FROM logs');
+  const clearStmt = db.prepare('DELETE FROM logs');
+
+  // query / count 共用的過濾條件(單一資料源)。加 l. 前綴:JOIN feeds 後欄位可能撞名,一律鎖定 logs 表。
+  // 關鍵字裡的 % 與 _ 是字面字元(搜「100%」不該變成萬用字元)→ 跳脫後才包 %…%
+  function logFilter({ from = 0, to = Number.MAX_SAFE_INTEGER, level = null, category = null, q = null } = {}) {
+    const where = ['l.ts >= @from', 'l.ts < @to'];
+    const params = { from, to };
+    if (level) { where.push('l.level = @level'); params.level = level; }
+    if (category) { where.push('l.category = @category'); params.category = category; }
+    if (q) {
+      where.push("(l.message LIKE @q ESCAPE '\\' OR l.detail LIKE @q ESCAPE '\\' OR f.title LIKE @q ESCAPE '\\')");
+      params.q = `%${String(q).replace(/[\\%_]/g, '\\$&')}%`;
+    }
+    return { where: where.join(' AND '), params };
+  }
 
   return {
     /** 寫一筆 log */
@@ -537,28 +569,19 @@ function makeLogsDao(db) {
       });
     },
     /** 查詢:可依 level / category / 關鍵字(訊息、細節、feed 標題)過濾,新到舊,支援分頁 */
-    query({ from = 0, to = Number.MAX_SAFE_INTEGER, level = null, category = null, q = null, limit = 50, offset = 0 } = {}) {
-      // 加 l. 前綴:JOIN feeds 後欄位可能撞名,一律鎖定 logs 表
-      const where = ['l.ts >= @from', 'l.ts < @to'];
-      const params = { from, to, limit, offset };
-      if (level) { where.push('l.level = @level'); params.level = level; }
-      if (category) { where.push('l.category = @category'); params.category = category; }
-      if (q) { where.push('(l.message LIKE @q OR l.detail LIKE @q OR f.title LIKE @q)'); params.q = `%${q}%`; }
+    query({ limit = 50, offset = 0, ...filter } = {}) {
+      const { where, params } = logFilter(filter);
       return db.prepare(
         `SELECT l.*, f.title AS feed_title FROM logs l
          LEFT JOIN feeds f ON f.id = l.feed_id
-         WHERE ${where.join(' AND ')} ORDER BY l.ts DESC LIMIT @limit OFFSET @offset`,
-      ).all(params);
+         WHERE ${where} ORDER BY l.ts DESC LIMIT @limit OFFSET @offset`,
+      ).all({ ...params, limit, offset });
     },
-    /** 符合過濾條件的總筆數(分頁用);條件必須與 query 同步,否則頁數會對不上 */
-    count({ from = 0, to = Number.MAX_SAFE_INTEGER, level = null, category = null, q = null } = {}) {
-      const where = ['l.ts >= @from', 'l.ts < @to'];
-      const params = { from, to };
-      if (level) { where.push('l.level = @level'); params.level = level; }
-      if (category) { where.push('l.category = @category'); params.category = category; }
-      if (q) { where.push('(l.message LIKE @q OR l.detail LIKE @q OR f.title LIKE @q)'); params.q = `%${q}%`; }
+    /** 符合過濾條件的總筆數(分頁用);條件與 query 共用 logFilter,頁數不會對不上 */
+    count(filter = {}) {
+      const { where, params } = logFilter(filter);
       return db.prepare(
-        `SELECT COUNT(*) n FROM logs l LEFT JOIN feeds f ON f.id = l.feed_id WHERE ${where.join(' AND ')}`,
+        `SELECT COUNT(*) n FROM logs l LEFT JOIN feeds f ON f.id = l.feed_id WHERE ${where}`,
       ).get(params).n;
     },
     /** 刪除早於指定時間的 log(保留天數用);回傳刪除筆數 */
@@ -567,7 +590,7 @@ function makeLogsDao(db) {
     },
     /** 清空所有 log。回傳刪除筆數。 */
     clear() {
-      return db.prepare('DELETE FROM logs').run().changes;
+      return clearStmt.run().changes;
     },
   };
 }

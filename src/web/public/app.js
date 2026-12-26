@@ -388,7 +388,7 @@ $('#feed-list').addEventListener('click', async (e) => {
         ? errs.map((en) => `<div class="err-item">
             <div class="err-head">
               <span class="err-date">${fmtTime(en.published_at || en.created_at).slice(0, 10)}</span>${
-              en.url ? `<a href="${esc(en.url)}" target="_blank" rel="noopener">${esc(en.title || '(無標題)')}</a>`
+              safeHref(en.url) ? `<a href="${esc(en.url)}" target="_blank" rel="noopener">${esc(en.title || '(無標題)')}</a>`
                      : `<span>${esc(en.title || '(無標題)')}</span>`
               }<button class="ghost err-dismiss" data-act="dismiss" data-eid="${en.id}" title="放棄翻譯：清除失敗狀態，RSS 改出原文，不再重試">清除</button>
             </div>
@@ -867,6 +867,8 @@ function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;'
 function fmtTime(ts) { const d = new Date(Number(ts) || 0); return d.toLocaleString('sv').slice(0, 19); }
 function fmt(n) { n = Number(n) || 0; return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'K' : String(n); }
 function fmtUsd(n) { n = Number(n) || 0; if (n === 0) return '$0'; if (n < 0.01) return '$' + n.toFixed(4); if (n < 1) return '$' + n.toFixed(3); return '$' + n.toFixed(2); }
+// 來源 feed 給的文章網址只在是 http(s) 時才做成連結(esc 擋不住 javascript: 這類 scheme)
+function safeHref(u) { return /^https?:\/\//i.test(String(u ?? '')); }
 function engineLabel(id) { return id === 'opencc' ? 'OpenCC 簡轉繁' : id === 'google' ? 'Google 翻譯' : id === 'gemini' ? 'Gemini' : '繼承全域'; }
 
 // 複製文字:優先 clipboard API(需 secure context),失敗則用暫時 textarea 後備

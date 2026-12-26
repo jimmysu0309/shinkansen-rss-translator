@@ -577,3 +577,67 @@ describe('usage.clear', () => {
     expect(ctx.usage.getStats().calls).toBe(0);
   });
 });
+
+// ─── 2026-12 重構補的護欄 ───
+describe('entries 排序索引(idx_entries_recency)', () => {
+  const plan = (db, sql, ...args) => db.prepare('EXPLAIN QUERY PLAN ' + sql).all(...args).map((r) => r.detail).join(' | ');
+  const LIST_SQL = 'SELECT * FROM entries WHERE feed_id = ? ORDER BY COALESCE(published_at, created_at) DESC, id DESC LIMIT ?';
+
+  it('listByFeed 的排序直接走索引,不必整個 feed 撈出來排序', () => {
+    const p = plan(ctx.db, LIST_SQL, 1, 50);
+    expect(p).toContain('idx_entries_recency');
+    expect(p).not.toContain('TEMP B-TREE');
+  });
+
+  it('遷移:既有 DB 的舊索引 idx_entries_published 被移除、新索引補上,資料與排序不變', () => {
+    const dbPath = join(mkdtempSync(join(tmpdir(), 'skf-idx-')), 'old.sqlite');
+    const old = new Database(dbPath);
+    old.exec(SCHEMA_SQL.replace(/CREATE INDEX IF NOT EXISTS idx_entries_recency[^;]*;/, ''));
+    old.exec('CREATE INDEX idx_entries_published ON entries(feed_id, published_at DESC)');
+    old.exec(`
+      INSERT INTO feeds (source_url, created_at) VALUES ('https://ex.com/feed', 1);
+      INSERT INTO entries (feed_id, guid, published_at, created_at) VALUES (1, 'old', 100, 1), (1, 'nodate', NULL, 300), (1, 'new', 200, 1);
+    `);
+    old.close();
+
+    const migrated = createDb(dbPath);
+    const names = migrated.db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all().map((r) => r.name);
+    expect(names).toContain('idx_entries_recency');
+    expect(names).not.toContain('idx_entries_published');
+    expect(migrated.entries.listByFeed(1).map((e) => e.guid)).toEqual(['nodate', 'new', 'old']);
+    migrated.db.close();
+  });
+});
+
+describe('logs 搜尋:關鍵字裡的 % 與 _ 是字面字元', () => {
+  beforeEach(() => {
+    ctx.logs.append({ ts: 1, message: '進度 100% 完成' });
+    ctx.logs.append({ ts: 2, message: '進度 1000 完成' });
+    ctx.logs.append({ ts: 3, message: 'feed_id 對不上' });
+    ctx.logs.append({ ts: 4, message: 'feedXid 對不上' });
+  });
+
+  it('搜「100%」只中含百分號的那筆', () => {
+    expect(ctx.logs.query({ q: '100%' }).map((l) => l.message)).toEqual(['進度 100% 完成']);
+    expect(ctx.logs.count({ q: '100%' })).toBe(1);
+  });
+
+  it('搜「feed_id」不把底線當單字元萬用字元', () => {
+    expect(ctx.logs.query({ q: 'feed_id' }).map((l) => l.message)).toEqual(['feed_id 對不上']);
+  });
+
+  it('query 與 count 用同一組條件(筆數一致)', () => {
+    const filter = { q: '完成', level: 'info', from: 2 };
+    expect(ctx.logs.count(filter)).toBe(ctx.logs.query(filter).length);
+  });
+});
+
+describe('upsertNew:回傳的 entry 用到才查', () => {
+  it('inserted 正確,entry 仍拿得到整列', () => {
+    const f = ctx.feeds.create({ source_url: 'https://ex.com/lazy' });
+    const r1 = ctx.entries.upsertNew({ feed_id: f.id, guid: 'g1', title: 'A' });
+    expect(r1.inserted).toBe(true);
+    expect(r1.entry.title).toBe('A');
+    expect(ctx.entries.upsertNew({ feed_id: f.id, guid: 'g1', title: 'B' }).inserted).toBe(false);
+  });
+});

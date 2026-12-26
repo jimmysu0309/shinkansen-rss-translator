@@ -916,3 +916,84 @@ describe('fetchFeed 大小上限', () => {
     expect(r.title).toBe('T');
   });
 });
+
+// ─── 2026-12 重構補的護欄(離線)───
+describe('processFeed:抓取失敗 / 缺金鑰 / 途中刪除 / 整輪不重疊', () => {
+  let ctx, feed;
+  const item = (n) => ({ guid: `g${n}`, title: `T${n}`, url: `https://ex.com/${n}`, contentHtml: `<p>B${n}</p>`, published_at: n });
+  const ok = (items) => async () => ({ notModified: false, title: 'F', items, etag: 'W/"v1"', lastModified: 'Mon, 01 Jan 2026' });
+  const fakeTranslate = async ({ title, contentHtml }) => ({
+    titleTranslated: `譯:${title}`, contentTranslated: contentHtml,
+    usage: { inputTokens: 100, outputTokens: 20, cachedTokens: 0 }, hadMismatch: false,
+  });
+
+  beforeEach(() => {
+    ctx = createDb(':memory:');
+    feed = ctx.feeds.create({ source_url: 'https://ex.com/feed' });
+  });
+
+  it('抓取失敗不清掉 etag / last-modified(下一輪仍可 conditional GET)', async () => {
+    await processFeed(ctx, feed, { apiKey: 'x', fetchFeed: ok([item(1)]), translateEntry: fakeTranslate });
+    const saved = ctx.feeds.get(feed.id);
+    expect(saved.etag).toBe('W/"v1"');
+    await expect(processFeed(ctx, saved, {
+      apiKey: 'x', fetchFeed: async () => { throw new Error('timeout'); }, translateEntry: fakeTranslate,
+    })).rejects.toThrow('timeout');
+    const after = ctx.feeds.get(feed.id);
+    expect(after.etag).toBe('W/"v1"');
+    expect(after.last_modified).toBe('Mon, 01 Jan 2026');
+    expect(after.last_error).toContain('timeout');
+  });
+
+  it('Gemini 引擎缺金鑰 → 整批留 pending、不消耗失敗額度、記一筆 warn', async () => {
+    // 不注入 translateEntry:走真實翻譯路徑的判斷(沒金鑰就不會真的打 API)
+    const r = await processFeed(ctx, feed, { apiKey: '', fetchFeed: ok([item(1), item(2)]) });
+    expect(r).toMatchObject({ added: 2, translated: 0, failed: 0, keySkipped: 2 });
+    const e = ctx.entries.getByGuid(feed.id, 'g1');
+    expect(e.translation_status).toBe('pending');
+    expect(e.translation_retries).toBe(0);
+    expect(ctx.logs.query({ level: 'warn' }).some((l) => l.message.includes('缺 Gemini API 金鑰'))).toBe(true);
+  });
+
+  it('免費引擎(opencc)不需要金鑰,照常翻', async () => {
+    const f = ctx.feeds.create({ source_url: 'https://ex.com/cc', engine: 'opencc' });
+    const r = await processFeed(ctx, f, { apiKey: '', fetchFeed: ok([{ ...item(1), title: '软件', contentHtml: '<p>视频</p>' }]) });
+    expect(r).toMatchObject({ translated: 1, keySkipped: 0 });
+    expect(ctx.entries.getByGuid(f.id, 'g1').title_translated).toBe('軟體');
+  });
+
+  it('處理途中 feed 被刪 → 停手不丟錯、已花的 token 仍記帳、後面的不再翻', async () => {
+    let calls = 0;
+    const translateEntry = async (entry) => {
+      calls++;
+      ctx.feeds.remove(feed.id); // 第一篇翻譯進行中,使用者按了刪除
+      return fakeTranslate(entry);
+    };
+    const r = await processFeed(ctx, feed, { apiKey: 'x', fetchFeed: ok([item(1), item(2), item(3)]), translateEntry });
+    expect(r.feedDeleted).toBe(true);
+    expect(calls).toBe(1);
+    expect(ctx.usage.getStats().calls).toBe(1);
+    expect(ctx.logs.query({ level: 'error' })).toHaveLength(0);
+  });
+
+  it('處理途中 feed 被刪,且當篇翻譯失敗 → 一樣停手不丟錯', async () => {
+    const translateEntry = async () => { ctx.feeds.remove(feed.id); throw new Error('boom'); };
+    const r = await processFeed(ctx, feed, { apiKey: 'x', fetchFeed: ok([item(1), item(2)]), translateEntry });
+    expect(r.feedDeleted).toBe(true);
+  });
+
+  it('processAllFeeds:上一輪還在跑 → 第二次呼叫回 null,不疊第二輪', async () => {
+    let release, fetches = 0;
+    const gate = new Promise((r) => { release = r; });
+    const deps = {
+      apiKey: 'x', translateEntry: fakeTranslate,
+      fetchFeed: async () => { fetches++; await gate; return { notModified: false, title: 'F', items: [item(1)], etag: null, lastModified: null }; },
+    };
+    const first = processAllFeeds(ctx, deps);
+    expect(await processAllFeeds(ctx, deps)).toBe(null);
+    release();
+    expect(await first).toHaveLength(1);
+    expect(fetches).toBe(1);
+    expect(await processAllFeeds(ctx, deps)).toHaveLength(1); // 跑完就解鎖
+  });
+});
