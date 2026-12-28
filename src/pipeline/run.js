@@ -9,6 +9,7 @@
 //   ✓ 全文抓取失敗:先用摘要翻出去 → 後續刷新補抓 → 上限 MAX_FULL_TEXT_ATTEMPTS 次後放棄
 //   ✓ 花費保險絲:同一篇 24h 內重翻次數上限、每日 token 預算(超過留 pending)
 //   ✓ 翻譯失敗:退避後自動重試 → 上限 MAX_TRANSLATE_ATTEMPTS 次後留在 error 等人工
+//   ✓ 預覽翻譯的 feed(preview_chars):只翻開頭,已翻段落隨 markDone 存下來
 //   ✓ 缺 Gemini 金鑰:整批留 pending(不消耗失敗額度);處理途中 feed 被刪:停手不報錯
 //   ✓ 整輪(processAllFeeds)不重疊;抓取失敗不清掉 conditional GET 快取
 //   ✗ 不驗:真實網路 / 真實 Gemini(用注入的 fake;真實走整合測試 / 部署)
@@ -104,6 +105,8 @@ export function buildTranslateOpts(ctx, feed, apiKey) {
     maxUnitsPerBatch: s.get('maxUnitsPerBatch', DEFAULT_MAX_UNITS_PER_BATCH),
     maxCharsPerBatch: s.get('maxCharsPerBatch', DEFAULT_MAX_CHARS_PER_BATCH),
     temperature: s.get('temperature', DEFAULT_TEMPERATURE),
+    // 預覽翻譯(逐 feed):只先翻開頭這麼多字元;null / 0 = 整篇翻。補翻全文走 complete-entry.js
+    previewChars: feed.preview_chars || 0,
   };
 }
 
@@ -308,9 +311,10 @@ async function processFeedLocked(ctx, feed, deps) {
         tokensIn: r.usage?.inputTokens || 0,
         tokensOut: r.usage?.outputTokens || 0,
         translatedAt: now(),
+        previewSegments: r.previewSegments ?? null,
       });
       ctx.ledger.record({ feedId: feed.id, guid: e.guid, url: e.url, ts: now() });
-      log('info', 'translate', `已翻譯:${e.title || '(無標題)'}`,
+      log('info', 'translate', `${r.previewSegments ? '已翻譯開頭(預覽)' : '已翻譯'}:${e.title || '(無標題)'}`,
         `模型 ${usageModel}｜in ${r.usage?.inputTokens || 0} out ${r.usage?.outputTokens || 0}`);
       translated++;
     } catch (err) {

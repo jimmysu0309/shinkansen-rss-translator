@@ -10,7 +10,8 @@ import Fastify from 'fastify';
 import cron from 'node-cron';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { buildFeedXml } from '../pipeline/rss-output.js';
+import { buildFeedXml, withHero } from '../pipeline/rss-output.js';
+import { requestCompletion } from '../pipeline/complete-entry.js';
 import {
   processFeed, isFeedInFlight, getLastRun, DEFAULT_MAX_ENTRIES_PER_FEED, MAX_TRANSLATE_ATTEMPTS,
   DEFAULT_DAILY_TOKEN_BUDGET, getTokenBudgetStatus,
@@ -118,6 +119,17 @@ function isHttpUrl(u) {
 // 不合法回 undefined(呼叫端回 400)—— 不默默夾值,免得使用者以為存的是自己打的數字。
 const MAX_ENTRIES_LIMIT = 10000;
 const MAX_ENTRIES_ERROR = `文章上限必須是 0–${MAX_ENTRIES_LIMIT} 的整數(留空 = 繼承全域)`;
+// 逐 feed 預覽翻譯字元數:null / '' / 0 = 關閉(回 null);合法整數回數字;不合法回 undefined
+const PREVIEW_CHARS_MIN = 200;
+const PREVIEW_CHARS_MAX = 20000;
+const PREVIEW_CHARS_ERROR = `預覽翻譯字元數必須是 ${PREVIEW_CHARS_MIN}–${PREVIEW_CHARS_MAX} 的整數(留空或 0 = 關閉,整篇翻譯)`;
+function normalizePreviewChars(v) {
+  if (v === null || v === undefined || v === '' || Number(v) === 0) return null;
+  const n = Number(v);
+  return Number.isInteger(n) && n >= PREVIEW_CHARS_MIN && n <= PREVIEW_CHARS_MAX ? n : undefined;
+}
+// 補翻全文的舊文章在 RSS 輸出多留幾天(見 /rss/:id)
+const COMPLETED_KEEP_IN_FEED_MS = 3 * 86400_000;
 function normalizeMaxEntries(v) {
   if (v === null || v === undefined || v === '') return null;
   const n = Number(v);
@@ -232,6 +244,12 @@ export function buildServer(ctx, opts = {}) {
     if (!feed) return reply.code(404).send({ error: 'feed 不存在' });
     const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 500);
     const entries = ctx.entries.listByFeed(feed.id, limit);
+    // 剛補翻全文的文章就算已經排到最新 limit 篇之外也要列出來:Miniflux 只從這份 feed 拿內容,
+    // 不列它就永遠停在「只翻了開頭」那一版。留 3 天,涵蓋每個訂閱帳號至少一次刷新。
+    const listed = new Set(entries.map((e) => e.id));
+    for (const e of ctx.entries.completedSince(feed.id, Date.now() - COMPLETED_KEEP_IN_FEED_MS)) {
+      if (!listed.has(e.id)) entries.push(e);
+    }
     // req.host 含 port(Fastify 5 起 req.hostname 不含 port,非 80/443 埠會產出錯網址)
     const selfUrl = `${req.protocol}://${req.host}/rss/${feed.id}`;
     const xml = buildFeedXml({ feed, entries, selfUrl });
@@ -303,7 +321,7 @@ export function buildServer(ctx, opts = {}) {
   // ─── 完整備份(設定 + feeds)───
   // 只備份使用者設定欄位,不含抓取狀態(etag / last_* / id)與 apiKey。
   const FEED_BACKUP_FIELDS = ['source_url', 'title', 'enabled', 'engine', 'model',
-    'service_tier', 'fetch_article', 'target_language', 'system_prompt', 'max_entries', 'exclude_categories'];
+    'service_tier', 'fetch_article', 'target_language', 'system_prompt', 'max_entries', 'exclude_categories', 'preview_chars'];
 
   app.get('/api/backup/export', async (req, reply) => {
     reply.header('content-disposition', 'attachment; filename="shinkansen-feed-backup.json"');
@@ -336,6 +354,10 @@ export function buildServer(ctx, opts = {}) {
       if ('max_entries' in patch) {
         const m = normalizeMaxEntries(patch.max_entries);
         if (m === undefined) delete patch.max_entries; else patch.max_entries = m;
+      }
+      if ('preview_chars' in patch) {
+        const pc = normalizePreviewChars(patch.preview_chars);
+        if (pc === undefined) delete patch.preview_chars; else patch.preview_chars = pc;
       }
       if ('exclude_categories' in patch) patch.exclude_categories = normalizeExcludeCategories(patch.exclude_categories);
       if ('engine' in patch && !ENGINE_IDS.has(patch.engine)) delete patch.engine; // 認不得的引擎不套用(沿用既有 / 全域預設)
@@ -400,8 +422,10 @@ export function buildServer(ctx, opts = {}) {
     if (body.engine && !ENGINE_IDS.has(body.engine)) return reply.code(400).send({ error: ENGINE_ERROR });
     const maxEntries = normalizeMaxEntries(body.max_entries);
     if (maxEntries === undefined) return reply.code(400).send({ error: MAX_ENTRIES_ERROR });
+    const previewChars = normalizePreviewChars(body.preview_chars);
+    if (previewChars === undefined) return reply.code(400).send({ error: PREVIEW_CHARS_ERROR });
     return reply.code(201).send(ctx.feeds.create({
-      ...body, max_entries: maxEntries, engine: engineOrDefault(body.engine),
+      ...body, max_entries: maxEntries, preview_chars: previewChars, engine: engineOrDefault(body.engine),
       exclude_categories: normalizeExcludeCategories(body.exclude_categories),
     }));
   });
@@ -421,6 +445,11 @@ export function buildServer(ctx, opts = {}) {
       const maxEntries = normalizeMaxEntries(body.max_entries);
       if (maxEntries === undefined) return reply.code(400).send({ error: MAX_ENTRIES_ERROR });
       body.max_entries = maxEntries;
+    }
+    if ('preview_chars' in body) {
+      const previewChars = normalizePreviewChars(body.preview_chars);
+      if (previewChars === undefined) return reply.code(400).send({ error: PREVIEW_CHARS_ERROR });
+      body.preview_chars = previewChars;
     }
     if ('exclude_categories' in body) body.exclude_categories = normalizeExcludeCategories(body.exclude_categories);
     if ('engine' in body && !ENGINE_IDS.has(body.engine)) return reply.code(400).send({ error: ENGINE_ERROR });
@@ -518,6 +547,28 @@ export function buildServer(ctx, opts = {}) {
     const ok = ctx.entries.dismissError(Number(req.params.id));
     if (!ok) return reply.code(404).send({ error: '找不到失敗狀態的文章(可能已重翻成功或已清除)' });
     return { ok: true };
+  });
+
+  // 補翻全文:預覽翻譯(只翻了開頭)的文章,把剩下的翻完。翻譯在背景跑,呼叫端重複打這支輪詢:
+  //   translating → 再等幾秒重打;full → 完成(附整篇譯文);error / unavailable → 附原因。
+  // 文章用 feedId + guid / hash(guid 的 SHA-256,Miniflux 的 entries.hash)/ url 指定,依序比對。
+  // 呼叫端在 Miniflux 那一側:拿不到 guid 原文,網址又可能被去掉追蹤參數,所以 hash 最準。
+  app.post('/api/entries/complete', async (req, reply) => {
+    const body = req.body || {};
+    const feed = ctx.feeds.get(Number(body.feedId));
+    if (!feed) return reply.code(404).send({ error: 'feed 不存在' });
+    const entry = (body.guid && ctx.entries.getByGuid(feed.id, String(body.guid)))
+      || (body.hash && ctx.entries.getByGuidHash(feed.id, String(body.hash)))
+      || (body.url && ctx.entries.getByUrl(feed.id, String(body.url)));
+    if (!entry) return reply.code(404).send({ error: '找不到這篇文章(可能已超過此 feed 的文章保留上限)' });
+    const r = requestCompletion(ctx, feed, entry, { apiKey: apiKey(), ...processDeps });
+    if (r.status !== 'full') return r;
+    const done = ctx.entries.get(entry.id);
+    return {
+      status: 'full',
+      title: done.title_translated || done.title || '',
+      content: withHero(done.content_translated || done.content_html || '', done.image_url),
+    };
   });
 
   // 重翻:把此 feed 翻譯失敗(error)的文章重設為 pending 再翻一次

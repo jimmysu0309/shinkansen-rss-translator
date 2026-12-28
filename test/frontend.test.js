@@ -307,6 +307,30 @@ describe('前端:feed 啟用/停用 toggle', () => {
   });
 });
 
+describe('前端:逐 feed 預覽翻譯字元數', () => {
+  beforeEach(boot);
+  // 驗欄位渲染與送出的 patch 形狀。不驗伺服器範圍檢查(preview.test.js)。
+
+  it('沒設定 → 欄位空白、不出徽章;儲存時空白送 null、填數字送數字', async () => {
+    const card = document.querySelector('#feed-list .feed-item[data-id="1"]');
+    const input = card.querySelector('[data-f="preview_chars"]');
+    expect(input.value).toBe('');
+    expect(card.querySelector('.feed-meta').textContent).not.toContain('預覽翻譯');
+    const save = async (raw) => {
+      global.fetch.mockClear();
+      // 存檔後列表會重繪,每次都要重新抓卡片
+      const c = document.querySelector('#feed-list .feed-item[data-id="1"]');
+      c.querySelector('[data-f="preview_chars"]').value = raw;
+      c.querySelector('[data-act="save"]').click();
+      await new Promise((r) => setTimeout(r, 30));
+      const call = global.fetch.mock.calls.find((c) => c[1]?.method === 'PATCH');
+      return JSON.parse(call[1].body).preview_chars;
+    };
+    expect(await save('')).toBeNull();
+    expect(await save('1200')).toBe(1200);
+  });
+});
+
 describe('前端:逐 feed 文章上限', () => {
   beforeEach(boot);
   // 驗表單渲染與送出的 patch 形狀。不驗伺服器範圍檢查(web.test.js)與視覺對齊(jsdom 不排版)。

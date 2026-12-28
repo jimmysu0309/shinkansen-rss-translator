@@ -32,6 +32,7 @@
 - **電子報原文連結**：email 轉成的 feed（如 LetterFeed）每篇沒有網址時，從信件內容認出網站上的原文網址當 `<link>`（目前認得 Substack，個人 token 一律去掉），閱讀器按「開原文」能直接開；認不得的才退回「來源 feed 網址 + #guid」。
 - **連結文用作者的永久連結**：Daring Fireball 這類「連結文」(Atom 的 alternate 指外站、related 指本站)，文章網址改用本站永久連結，被評論的外站網址前置成內文第一段，閱讀器的來源網域不會變成 nytimes.com 之類。
 - **沒署名的文章退用頻道作者**：文章本身沒有作者時，改用來源 Atom feed 頻道層的 `<author>`（多半是媒體名稱），作者欄不會變空白。RSS 頻道的 `webMaster` / `managingEditor` 是信箱，不會拿來當作者。
+- **預覽翻譯（只先翻開頭）**：文章量大、不一定每篇都讀的 feed（例：The Atlantic），在編輯面板「**預覽翻譯字元數**」填數字（例 `1200`），新文章就只翻標題與開頭約這麼多字元（切在段落邊界，清單 / 表格不拆），後面保留原文並插入一行「以下尚未翻譯（Shinkansen 預覽翻譯）」。總字元在 2.5 倍以內的短文仍整篇翻。讀者要看全文時由外部呼叫 `POST /api/entries/complete`（`{feedId, url}` 或 `{feedId, guid}`）補翻：只翻剩下的段落、不重翻開頭，背景執行，重複呼叫同一支輪詢（`translating` → `full`）。補翻完的文章 3 天內固定列在 RSS 輸出，就算已排到最新 50 篇之外，下游閱讀器刷新就拿得到整篇譯文。空白或 0 = 關閉；只對 Gemini 引擎有效。
 - **依分類排除文章**：綜合 feed 裡混有另外單獨訂閱的子專欄時（例：The Verge 主 feed 內含 Installer / The Stepback / Optimizer 電子報），在編輯面板「**排除分類**」填分類名（逗號分隔），RSS / Atom 的 `<category>` 完全相符（不分大小寫）的文章**入庫前就丟掉**——不翻譯、不燒 token、輸出也不會出現。已入庫的舊文章不追溯。
 - **排程**：cron 定期自動處理所有啟用中的 feed。
 - **conditional GET**：etag / last-modified，未更新不重抓；XML 解析失敗（上游偶發截斷回應）自動隔 3 秒重抓一次。
@@ -69,7 +70,7 @@ src/
   server.js            進入點（開 DB、載 .env、排程、listen）
 deploy/extra-ca.pem    額外信任的根憑證（compose 以 NODE_EXTRA_CA_CERTS 掛入）
 vendor/shinkansen/     Shinkansen 引擎（git submodule）
-test/                  vitest(459 tests)
+test/                  vitest(485 tests)
 ```
 
 ---
@@ -179,7 +180,7 @@ http://shinkansen-rss:8088/rss/<feedId>
 
 - **新增 feed**：Feeds 分頁貼網址 →（可先按「測試」確認抓得到）→「新增 Feed」。
 - **翻譯**：按 feed 卡片「刷新」，或等排程自動跑（頻率在設定頁調）。
-- **編輯 feed**：卡片「編輯」可改**來源網址**（換網址自動清 etag 快取）/ 標題 / 引擎 / 模型 / 文章上限 / 排除分類 / 抓全文（不做分類——feed 分類請在 Miniflux 匯入後自行整理）。
+- **編輯 feed**：卡片「編輯」可改**來源網址**（換網址自動清 etag 快取）/ 標題 / 引擎 / 模型 / 文章上限 / 預覽翻譯字元數 / 排除分類 / 抓全文（不做分類——feed 分類請在 Miniflux 匯入後自行整理）。
 - **啟用 / 停用**：卡片右上的開關一鍵停用（排程略過、卡片變淡；RSS 輸出仍可讀）／重新啟用。
 - **逐 feed 覆寫**：新增或編輯時可指定引擎 / 模型 / 是否抓全文；編輯面板另可設該 feed 的**文章上限**（空白 = 繼承全域，**0** = 不限制）——「精選 / best-of」這類會反覆列出舊文章的 feed 建議調高。
 - **查失敗原因**：點卡片上的「**N 失敗**」badge 展開失敗清單（日期、標題連回原文、完整錯誤訊息）；每條下方顯示自動重試狀態（「已失敗 2/5 次，稍後自動重試」）；每條可「**清除**」放棄翻譯（該篇 RSS 改出原文、不再重試）。

@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS feeds (
   system_prompt      TEXT,                             -- 逐 feed 覆寫;null = 用全域
   max_entries        INTEGER,                          -- 逐 feed 文章上限;null = 用全域 maxEntriesPerFeed,0 = 不限制
   exclude_categories TEXT,                             -- 逗號分隔;文章分類命中任一即不入庫(不翻譯);null = 不排除
+  preview_chars      INTEGER,                          -- 預覽翻譯:只先翻開頭這麼多字元,其餘等使用者要求再補翻;null = 關閉(整篇翻)
   -- 抓取狀態(conditional GET)
   etag               TEXT,
   last_modified      TEXT,
@@ -59,6 +60,8 @@ CREATE TABLE IF NOT EXISTS entries (
   tokens_out             INTEGER NOT NULL DEFAULT 0,
   created_at             INTEGER NOT NULL,
   translated_at          INTEGER,
+  preview_segments       TEXT,     -- 預覽翻譯已翻好的開頭幾段譯文(JSON 字串陣列);非 null = 這篇只翻了開頭,補翻全文後清成 null
+  completed_at           INTEGER,  -- 補翻全文完成的時間(ms);RSS 輸出靠它把剛補翻的舊文章再列出來,讓 Miniflux 抓到新內容
   UNIQUE (feed_id, guid)
 );
 

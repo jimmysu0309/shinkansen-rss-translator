@@ -5,7 +5,7 @@
 //
 // better-sqlite3 是同步 API(無 await),對這種低併發、單程序的 feed 伺服器最單純。
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { SCHEMA_SQL } from './schema.js';
 
@@ -46,6 +46,8 @@ function migrate(db) {
   if (!entryCols.has('translation_retries')) {
     db.exec('ALTER TABLE entries ADD COLUMN translation_retries INTEGER NOT NULL DEFAULT 0');
   }
+  if (!entryCols.has('preview_segments')) db.exec('ALTER TABLE entries ADD COLUMN preview_segments TEXT');
+  if (!entryCols.has('completed_at')) db.exec('ALTER TABLE entries ADD COLUMN completed_at INTEGER');
   if (!entryCols.has('translation_failed_at')) {
     db.exec('ALTER TABLE entries ADD COLUMN translation_failed_at INTEGER');
   }
@@ -60,6 +62,7 @@ function migrate(db) {
   if (!feedCols.has('max_entries')) {
     db.exec('ALTER TABLE feeds ADD COLUMN max_entries INTEGER');
   }
+  if (!feedCols.has('preview_chars')) db.exec('ALTER TABLE feeds ADD COLUMN preview_chars INTEGER');
   if (!feedCols.has('exclude_categories')) {
     db.exec('ALTER TABLE feeds ADD COLUMN exclude_categories TEXT');
   }
@@ -127,9 +130,9 @@ function makeSettingsDao(db) {
 function makeFeedsDao(db) {
   const insert = db.prepare(`
     INSERT INTO feeds (source_url, title, enabled, engine, model, service_tier,
-                       fetch_article, target_language, system_prompt, max_entries, exclude_categories, created_at)
+                       fetch_article, target_language, system_prompt, max_entries, exclude_categories, preview_chars, created_at)
     VALUES (@source_url, @title, @enabled, @engine, @model, @service_tier,
-            @fetch_article, @target_language, @system_prompt, @max_entries, @exclude_categories, @created_at)
+            @fetch_article, @target_language, @system_prompt, @max_entries, @exclude_categories, @preview_chars, @created_at)
   `);
   const byId = db.prepare('SELECT * FROM feeds WHERE id = ?');
   const byUrl = db.prepare('SELECT * FROM feeds WHERE source_url = ?');
@@ -143,7 +146,7 @@ function makeFeedsDao(db) {
   `);
 
   const FIELDS = ['source_url', 'title', 'enabled', 'engine', 'model', 'service_tier',
-    'fetch_article', 'target_language', 'system_prompt', 'max_entries', 'exclude_categories'];
+    'fetch_article', 'target_language', 'system_prompt', 'max_entries', 'exclude_categories', 'preview_chars'];
 
   return {
     create(feed, now) {
@@ -160,6 +163,7 @@ function makeFeedsDao(db) {
         system_prompt: feed.system_prompt ?? null,
         max_entries: feed.max_entries ?? null,
         exclude_categories: feed.exclude_categories ?? null,
+        preview_chars: feed.preview_chars ?? null,
         created_at: at,
       };
       const info = insert.run(row);
@@ -234,9 +238,28 @@ function makeEntriesDao(db) {
     UPDATE entries SET title_translated = @title_translated, content_translated = @content_translated,
       translation_status = 'done', translation_error = NULL,
       translation_retries = 0, translation_failed_at = NULL,
-      tokens_in = @tokens_in, tokens_out = @tokens_out, translated_at = @translated_at
+      tokens_in = @tokens_in, tokens_out = @tokens_out, translated_at = @translated_at,
+      preview_segments = @preview_segments, completed_at = NULL
     WHERE id = @id
   `);
+  // 補翻全文完成:換上整篇譯文、清掉預覽紀錄;token 是累加(預覽 + 補翻才是這篇的總花費)
+  const markCompleted = db.prepare(`
+    UPDATE entries SET content_translated = @content_translated, preview_segments = NULL,
+      tokens_in = tokens_in + @tokens_in, tokens_out = tokens_out + @tokens_out, completed_at = @at
+    WHERE id = @id AND translation_status = 'done' AND preview_segments IS NOT NULL
+  `);
+  const byUrlInFeed = db.prepare('SELECT * FROM entries WHERE feed_id = ? AND url = ? ORDER BY id DESC LIMIT 1');
+  // 去掉 query / fragment 後相同也算同一篇:下游閱讀器(Miniflux)會把 utm_* 這類追蹤參數拿掉,
+  // 它手上的網址常比來源 feed 給的短。不用 LIKE(網址裡的 % 與 _ 會被當萬用字元)。
+  const byUrlLoose = db.prepare(`
+    SELECT * FROM entries WHERE feed_id = @feed_id
+      AND (url = @base OR substr(url, 1, length(@base) + 1) IN (@base || '?', @base || '#'))
+    ORDER BY id DESC LIMIT 1
+  `);
+  const guidsByFeed = db.prepare('SELECT id, guid FROM entries WHERE feed_id = ?');
+  const completedSince = db.prepare(
+    'SELECT * FROM entries WHERE feed_id = ? AND completed_at >= ? ORDER BY completed_at DESC LIMIT 100',
+  );
   const markError = db.prepare(`
     UPDATE entries SET translation_status = 'error', translation_error = @err,
       translation_retries = translation_retries + 1, translation_failed_at = @at
@@ -339,7 +362,7 @@ function makeEntriesDao(db) {
       }
       return out;
     },
-    markDone(id, { titleTranslated, contentTranslated, tokensIn = 0, tokensOut = 0, translatedAt }) {
+    markDone(id, { titleTranslated, contentTranslated, tokensIn = 0, tokensOut = 0, translatedAt, previewSegments = null }) {
       markDone.run({
         id,
         title_translated: titleTranslated ?? null,
@@ -347,9 +370,36 @@ function makeEntriesDao(db) {
         tokens_in: tokensIn,
         tokens_out: tokensOut,
         translated_at: translatedAt ?? Date.now(),
+        preview_segments: Array.isArray(previewSegments) ? JSON.stringify(previewSegments) : null,
       });
       return byId.get(id);
     },
+    /** 補翻全文完成(只對「done 且還是預覽」的文章生效);回傳是否有更新 */
+    markCompleted(id, { contentTranslated, tokensIn = 0, tokensOut = 0, at }) {
+      return markCompleted.run({
+        id, content_translated: contentTranslated, tokens_in: tokensIn, tokens_out: tokensOut, at: at ?? Date.now(),
+      }).changes > 0;
+    },
+    /** 依文章網址找(同網址多筆取最新) */
+    getByUrl(feedId, url) {
+      const exact = byUrlInFeed.get(feedId, url);
+      if (exact) return exact;
+      const base = String(url).replace(/[?#].*$/, '');
+      return base ? byUrlLoose.get({ feed_id: feedId, base }) : undefined;
+    },
+    /**
+     * 依 guid 的 SHA-256(hex)找。Miniflux 不留 guid 原文,只存它的雜湊(entries.hash),
+     * 而本服務輸出 Atom 的 <id> 就是 guid —— 所以 Miniflux 那邊的 hash 可以直接拿來對。
+     */
+    getByGuidHash(feedId, hash) {
+      const want = String(hash).toLowerCase();
+      for (const r of guidsByFeed.all(feedId)) {
+        if (createHash('sha256').update(r.guid).digest('hex') === want) return byId.get(r.id);
+      }
+      return undefined;
+    },
+    /** since 之後補翻完成的文章(RSS 輸出用) */
+    completedSince(feedId, since) { return completedSince.all(feedId, since); },
     /** 標記翻譯失敗;失敗次數 +1 並記下時間(自動重試的上限 / 退避靠這兩欄) */
     markError(id, err, now) {
       markError.run({ id, err: String(err).slice(0, 500), at: now ?? Date.now() });

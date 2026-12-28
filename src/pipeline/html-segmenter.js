@@ -18,6 +18,8 @@
 //     CJK 標記旁幻覺空白收斂與中英交界補空格;單一段落壞掉不影響其他段落
 //   ✓ 模型幻覺的字面 \n / HTML 標籤字面(原文沒有的)剝除,不讓「</sub>」顯示在譯文
 //   ✓ 數學公式(MathML / MathJax / KaTeX)整顆原子保留;首字放大(drop cap)整字送翻、回填只留首字 —— 跟進 Shinkansen v2.7.11
+//   ✓ 預覽翻譯(只翻開頭 k 段):k 會延伸到不可拆容器(清單 / 表格)的邊界;回填時 k 段之後的 DOM 原封不動,
+//     「以下尚未翻譯」標記插在第 k 段所屬的頂層區塊之後(不會插進 <ul> / <table> 裡面)
 //   ✗ 不驗:真實翻譯品質(整合測試 translateEntry 驗)
 //
 // 歷史:v1 用「文字節點層級」切段(結構安全但句子被 inline 切碎);此版換 block+佔位符提升語序品質。
@@ -36,6 +38,8 @@ const BLOCK_TAGS = new Set([
   'DD', 'DT', 'FIGCAPTION', 'SUMMARY', 'TD', 'TH', 'CAPTION', 'SECTION', 'ARTICLE',
   'HEADER', 'FOOTER', 'ASIDE', 'MAIN', 'UL', 'OL', 'DL', 'TABLE', 'THEAD', 'TBODY', 'TR', 'FIGURE',
 ]);
+// 可以直接放段落的容器:預覽翻譯的「以下尚未翻譯」標記可以插在它們的子層之間(見 segmentHtml 的 anchorOf)
+const FLOW_CONTAINER_TAGS = new Set(['DIV', 'SECTION', 'ARTICLE', 'MAIN', 'ASIDE', 'HEADER', 'FOOTER', 'BLOCKQUOTE']);
 // 原子(不可翻、無文字)inline 元素 → 自閉合佔位符
 const ATOMIC_TAGS = new Set(['IMG', 'BR', 'HR', 'WBR', 'INPUT', 'SVG', 'VIDEO', 'AUDIO', 'IFRAME', 'EMBED', 'OBJECT']);
 
@@ -569,14 +573,56 @@ export function segmentHtml(html, opts = {}) {
     // 不送翻:省 token,也避免 LLM 對「只有標記」的輸入亂補字
     .filter((p) => hasTranslatable(p.text.replace(MARKER_RE, '')));
   const texts = prepared.map((p) => p.text);
+  // 每段去掉佔位符後的字元數(預覽翻譯用來算「翻到第幾段」)
+  const charCounts = texts.map((t) => t.replace(MARKER_RE, '').length);
 
-  function reassemble(translations) {
-    if (!Array.isArray(translations) || translations.length !== prepared.length) {
+  // 預覽切點的錨:從該段往上爬到「父層可以直接放段落」的那一層(body 或 div / section 這類容器)。
+  // 清單項目、表格儲存格會爬到整個 <ul> / <table>:標記不能插在它們裡面,切點也不能落在它們中間。
+  const anchorOf = (p) => {
+    let node = p.u.kind === 'block' ? p.u.node : p.u.nodes[p.u.nodes.length - 1];
+    while (node.parentNode && node.parentNode !== body && !FLOW_CONTAINER_TAGS.has(node.parentNode.tagName)) {
+      node = node.parentNode;
+    }
+    return node;
+  };
+
+  /**
+   * 預覽翻譯要翻前幾段:累計字元數達 minChars 就停,再延伸到錨的邊界(同一個清單 / 表格內的段落一起翻)。
+   * 回傳值等於總段數 = 整篇都翻(文章比預覽長度短)。
+   */
+  function previewCount(minChars) {
+    let chars = 0, k = 0;
+    while (k < prepared.length && chars < minChars) chars += charCounts[k++];
+    if (k === 0 || k >= prepared.length) return k;
+    const anchor = anchorOf(prepared[k - 1]);
+    while (k < prepared.length && anchorOf(prepared[k]) === anchor) k++;
+    return k;
+  }
+
+  /**
+   * @param {string[]} translations 譯文。整篇翻:長度 = 總段數;預覽翻譯:長度 = partial.count(只含前 count 段)
+   * @param {{count:number, markerHtml?:string}} [partial] 預覽翻譯:只回填前 count 段,其餘段落的 DOM 原封不動,
+   *   並在第 count 段的錨之後插入 markerHtml
+   */
+  function reassemble(translations, partial) {
+    const count = partial ? partial.count : prepared.length;
+    if (!Number.isInteger(count) || count < 0 || count > prepared.length) {
+      throw new Error(`html-segmenter 預覽段數不合法:${count}(總段數 ${prepared.length})`);
+    }
+    if (!Array.isArray(translations) || translations.length !== count) {
       throw new Error(
-        `html-segmenter 段數不符:輸入 ${prepared.length} 段、譯文 ${translations?.length} 段(防漏譯不變量被破壞)`,
+        `html-segmenter 段數不符:輸入 ${count} 段、譯文 ${translations?.length} 段(防漏譯不變量被破壞)`,
       );
     }
-    for (let i = 0; i < prepared.length; i++) {
+    // 標記要在回填之前插:run 單位回填時會把原節點換掉,先插才抓得到位置
+    if (partial && partial.markerHtml && count > 0 && count < prepared.length) {
+      const anchor = anchorOf(prepared[count - 1]);
+      const tmp = document.createElement('div');
+      tmp.innerHTML = partial.markerHtml;
+      const before = anchor.nextSibling;
+      while (tmp.firstChild) anchor.parentNode.insertBefore(tmp.firstChild, before);
+    }
+    for (let i = 0; i < count; i++) {
       const p = prepared[i];
       const t = translations[i];
       if (opts.keepUnchanged && t === p.text) continue;
@@ -603,5 +649,5 @@ export function segmentHtml(html, opts = {}) {
     return body.innerHTML;
   }
 
-  return { texts, reassemble };
+  return { texts, reassemble, charCounts, previewCount };
 }
